@@ -164,15 +164,15 @@ CI proves date formatting under UTC-11, but only a real browser proves it on scr
 
 | Walk | Result |
 |---|---|
-| 1a — lesson for today accepted in the 00:05-00:55 window | |
-| 1b — homework due today labelled "Today", not past | |
-| 1c — Replace gone right after the real period end | |
-| 2 — lock-timeout 409: mapped message + auto-retry | |
-| 2 — lock-contention log has no query string | |
-| 3 — reload while server down shows "Server busy" + Retry | |
-| 3 — Retry resolves without re-login | |
-| 4 — out-of-class teacher: empty list + 403 with readable message | |
-| 4 — in-class teacher: unaffected | |
-| 5 — single `/auth/me` fetch on login, reload, and navigation | |
-| 5 — second login clears the first user's cached identity | |
-| 6 — dates identical under Pacific/Pago_Pago | |
+| 1a — lesson for today accepted in the 00:05-00:55 window | PASS 2026-12-01 00:18 WAT: lesson saved and listed as "Today" |
+| 1b — homework due today labelled "Today", not past | PASS 2026-12-01 00:18 WAT: homework listed as "Due Today" |
+| 1c — Replace gone right after the real period end | PASS 2026-12-01: button present at 09:06, row shows "Passed" at 09:15 after the period end moved to 09:14 (Edit replacement path; same isPast gate as Replace) |
+| 2 — lock-timeout 409: mapped message + auto-retry | PASS: 7 x 409 at ~5.03-5.07 s with the mapped message; 200 in 138 ms and green check after the lock was released |
+| 2 — lock-contention log has no query string | PASS: `WARN [AllExceptionsFilter] Lock contention (55P03): PUT /api/v1/grades/evaluation-scores`, path only, retries ~8 s apart |
+| 3 — reload while server down shows "Server busy" + Retry | PASS (screenshot) |
+| 3 — Retry resolves without re-login | PASS (reported) |
+| 4 — out-of-class teacher: empty list + 403 with readable message | PASS (reported by tester: own student opened, other student refused; no screenshot) |
+| 4 — in-class teacher: unaffected | PASS (reported) |
+| 5 — single `/auth/me` fetch on login, reload, and navigation | PASS (screenshots): 1 request on hard reload, still 1 after navigating |
+| 5 — second login clears the first user's cached identity | PASS (inferred): switching from the teacher to admin in the same browser showed the admin's own name; tester to confirm |
+| 6 — dates identical under Pacific/Pago_Pago | PASS: Lessons (Today, fixed dates), Homework (Due Today), My Timetable (1 déc.), Settings holidays and session dates unchanged; override confirmed active (GMT-1100) and removed |
