@@ -9056,3 +9056,65 @@ renders exactly the filtered rows; `StudentDetailPage` shows the backend's own s
 
 Full suites green: backend e2e 57/57 suites, 727/727 tests; frontend 89/89 files, 609/609
 tests. `pnpm typecheck`/`pnpm lint` clean.
+
+## 2026-12-01 — v0.9.1: grade-grid lock sync (`use-score-entry-save-queue.ts`)
+
+Found in the v0.9 walk, pre-existing from v0.7.4: a grid left open across an Unpublish stayed
+locked until a reload; across a Publish it stayed editable until a save 409'd. Cause: `HYDRATE`
+runs once per params key and bakes `evaluationStatus`/row `status === "PUBLISHED"` into each
+cell as a sticky `locked` status, with nothing reacting to a later change. Web only, no API
+change.
+
+**Design — transition tracking, not a lock-origin field.** A `prevLocked` ref (`Map<studentId,
+boolean>`), seeded by `HYDRATE` and updated by a second effect declared immediately after it
+(load-bearing order: HYDRATE always resets this ref first on a params-key change, so the sync
+effect never compares against a stale map). That second effect computes each row's current
+PUBLISHED-lock state via a shared `isRowLocked(status)` helper (still PUBLISHED-only — see the
+SPEC_V0.9.md carry-over note below) and dispatches `SYNC_LOCKS` with only the studentIds whose
+computed value actually differs from `prevLocked` — keyed off a cheap string signature so the
+effect does not re-run on every grid refetch, only when some row's answer changes.
+
+An earlier draft of this design added a `lockSource: "sync" | "reactive"` field to `CellState`
+so the sync effect would never clear a cell a 409 had just locked reactively. Replaced before
+building: a mid-edit Publish leaves a cell "pending" (edits always win over a sync-driven lock —
+see below), so if that same cell is *later* reactively locked by its own save hitting the
+server's `lockedStudentIds` 409, the sync effect must still be able to clear it once that row's
+*own* signature genuinely flips back to unlocked — a `lockSource` guard would have left it stuck
+locked forever (no remount, by design) instead. The simpler rule that survived: `SYNC_LOCKS`
+locks a cell on a false→true transition unless it's `pending`/`saving`/`error` (an in-progress
+edit is never clobbered by a sync; `saved` is NOT in that skip list — it's a transient
+post-success flash, the value is already persisted, locking it early is harmless); it unlocks
+any currently-locked cell on a true→false transition, regardless of how it got locked. Verified
+with two tests specifically for the exam track (the only track with genuinely per-row,
+independent status): a reactive lock on one student survives an unrelated student's row
+changing status, and clears only once its own row's signature actually flips back.
+
+**Tests:** `use-score-entry-save-queue.test.tsx` — DRAFT→PUBLISHED and PUBLISHED→DRAFT via
+`rerender` (no remount); a pending edit survives a sync; the two reactive-lock-vs-signature
+tests above; switching class-arm/subject/evaluation resets tracking cleanly (no leak from the
+old roster, including a *second* transition after the switch, to prove `prevLocked` was actually
+reset and not just overwritten-and-ignored). `ScoreEntryGrid.test.tsx` — the same five
+acceptance points at the component level via `queryClient.setQueryData` on an already-rendered
+grid (no remount, no second mock response), plus the exam-track case end to end.
+
+**Pre-existing bug found and worked around while writing the component-level tests, not fixed:**
+leaving a cell "pending" when a test ends relies on RTL's "flush on unmount" cleanup effect
+(`use-score-entry-save-queue.ts`) to drain it — but `dispatch` into an already-unmounting
+component is silently dropped by React, so the cell can never actually clear "pending", and
+`attemptFlush`'s own "stranded during flight" re-check recurses on itself forever. Under a
+pure-microtask-resolving mock (no real I/O delay) this is a tight loop, not a hang — it OOM'd a
+test run before being traced (`FLUSH_LOOP_DETECTED` guard, `sample`-style iteration count, not a
+debugger). Fixed in the test (drain the pending cell for real before it ends, and give the save
+mock the same artificial I/O delay `use-score-entry-save-queue.test.tsx`'s `mockFetchSequence`
+already uses, for the same documented reason). The underlying fragility in `attemptFlush` itself
+is untouched — out of scope here, not asked for, and the existing behavior (a cell stranded at a
+real unmount just sits, it does not visibly loop in production) is not worse than before this
+change. Logged in the SPEC_V0.9.md v0.9.1 carry-over list.
+
+Live-stack check (acceptance 1 and 2): fresh `docker-compose up` (migrations + seed run
+manually — the `api` image's `CMD` is `start:dev` only, no bundled migrate/seed step), publish
+and unpublish driven via `curl` against a real session while watching an open grid in the
+browser — both passed, no reload.
+
+`pnpm --filter web typecheck && lint && test`: green (89/89 files, 620/620 tests — 11 new).
+Committed, not pushed pending diff review.

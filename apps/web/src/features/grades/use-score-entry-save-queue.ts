@@ -1,8 +1,19 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import type { EvaluationScoresResponse, ExamScoresResponse, SaveEvaluationScoresResponse, SaveExamScoresResponse } from "@scholametric/shared";
+import type { EvaluationScoresResponse, ExamScoresResponse, ResultStatus, SaveEvaluationScoresResponse, SaveExamScoresResponse } from "@scholametric/shared";
 import { apiRequest, ApiError, getErrorMessage } from "../../lib/api-client";
 import { type EntryParams, entryId, idFieldName, scoresEndpoint, scoresQueryKey } from "./score-entry-track";
+
+// v0.9.1 (docs/DECISIONS.md) — shared by HYDRATE and the SYNC_LOCKS effect
+// below so the two can never compute even slightly different "is this row
+// published" answers. Deliberately PUBLISHED-only, same gap HYDRATE's
+// exam branch already had (PENDING_APPROVAL also blocks a save
+// server-side — see exams.service.ts's own lock check — but isn't
+// proactively reflected here; the reactive lockedStudentIds 409 path
+// still catches it, same as before this change). Logged, not fixed here.
+function isRowLocked(status: ResultStatus): boolean {
+  return status === "PUBLISHED";
+}
 
 export type CellStatus = "idle" | "pending" | "saving" | "saved" | "error" | "locked";
 
@@ -31,7 +42,8 @@ type Action =
   | { type: "FLUSH_SUCCESS"; sent: Map<string, SentValue>; results: Map<string, SentValue> }
   | { type: "FLUSH_ERROR"; sent: Map<string, SentValue>; message: string }
   | { type: "REQUEUE"; studentIds: string[] }
-  | { type: "LOCK"; studentIds: string[]; message?: string };
+  | { type: "LOCK"; studentIds: string[]; message?: string }
+  | { type: "SYNC_LOCKS"; rows: { studentId: string; locked: boolean }[] };
 
 type State = Map<string, CellState>;
 
@@ -116,6 +128,38 @@ function reducer(state: State, action: Action): State {
       }
       return next;
     }
+    // v0.9.1 (docs/DECISIONS.md) — reacts to a PUBLISHED<->DRAFT transition
+    // on an already-open grid (publish/unpublish from another tab, or the
+    // same page after a mutation elsewhere on it), so cells track the
+    // server without a reload. Keyed on a per-studentId PREVIOUS-vs-CURRENT
+    // comparison done by the effect below, not on the cell's own current
+    // status — `rows` here only ever contains studentIds whose computed
+    // locked value actually changed, so "untouched" rows never reach this
+    // case at all. A cell mid-save (pending/saving) or already erroring is
+    // left alone on a false->true transition — its own save attempt will
+    // hit the server's existing lockedStudentIds 409 and lock reactively,
+    // same as before this change; "saved" is NOT skipped (a transient
+    // post-save flash, its value is already persisted, locking it early is
+    // harmless). true->false unlocks any currently-locked cell regardless
+    // of how it got locked (including one a 409 locked reactively) — once
+    // the signature itself confirms unlocked, that's authoritative.
+    case "SYNC_LOCKS": {
+      const next = new Map(state);
+      let changed = false;
+      for (const row of action.rows) {
+        const current = next.get(row.studentId);
+        if (!current) continue;
+        if (row.locked) {
+          if (current.status === "pending" || current.status === "saving" || current.status === "error") continue;
+          next.set(row.studentId, { ...current, status: "locked", error: undefined });
+        } else {
+          if (current.status !== "locked") continue;
+          next.set(row.studentId, { ...current, status: "idle", error: undefined });
+        }
+        changed = true;
+      }
+      return changed ? next : state;
+    }
     default:
       return state;
   }
@@ -162,47 +206,89 @@ export function useScoreEntrySaveQueue(
   }, [state]);
 
   const hydratedKeyRef = useRef<string | null>(null);
+  // v0.9.1 (docs/DECISIONS.md) — the PUBLISHED-lock signature at the time
+  // each studentId was last reconciled (by HYDRATE below, or by the
+  // SYNC_LOCKS effect that follows it), keyed by studentId so a per-row
+  // exam-track transition can be told apart from an unrelated row's. Reset
+  // (not merged) by HYDRATE on every params-key change — SYNC_LOCKS must
+  // never compare against a map left over from the PREVIOUS class/subject/
+  // evaluation, which is also why that effect is declared AFTER this one:
+  // within one commit, effects run in declaration order, so HYDRATE's own
+  // reset (below) always lands before SYNC_LOCKS reads this ref for the
+  // new key. See use-score-entry-save-queue.test.tsx's switch-params test.
+  const prevLockedRef = useRef<Map<string, boolean>>(new Map());
+
   useEffect(() => {
     if (!grid) return;
     const key = scoresQueryKey(params).join("|");
     if (hydratedKeyRef.current === key) return; // don't clobber in-progress edits on an unrelated cache update
     hydratedKeyRef.current = key;
-    dispatch({
-      type: "HYDRATE",
-      // Deliberately NOT folding grid.locked (term-wide) in here —
-      // HYDRATE only runs ONCE per params key (see the guard above, by
-      // design, to protect in-progress edits from a later cache update),
-      // so anything baked in at hydrate time would go stale the moment
-      // an unlock/relock changes grid.locked without a full remount.
-      // Term-wide lock is instead read LIVE from gridQuery.data on every
-      // render (see ScoreEntryGrid) — PUBLISHED-lock is legitimately
-      // "sticky" per student (updated reactively only via the save
-      // queue's own 409 handling), term-lock is grid-wide and must track
-      // the current query data exactly.
-      //
-      // v0.7.4 step 1 (SPEC_V0.7.4.md §2) — evaluations moved their
-      // PUBLISHED-lock to a single top-level `evaluationStatus` field
-      // (publish is now atomic across an evaluation's whole roster, so
-      // there's no per-row variance left to represent); exams are
-      // untouched this step and still carry a per-row `status` (subject-
-      // level, can genuinely vary row to row). Narrowed on `grid` itself
-      // (not a hoisted boolean) so each branch's row type stays correct.
-      rows: "evaluationId" in grid
-        ? grid.rows.map((row) => ({
-            studentId: row.studentId,
-            rawScore: row.rawScore,
-            isAbsent: row.isAbsent,
-            locked: grid.evaluationStatus === "PUBLISHED",
-          }))
-        : grid.rows.map((row) => ({
-            studentId: row.studentId,
-            rawScore: row.rawScore,
-            isAbsent: row.isAbsent,
-            locked: row.status === "PUBLISHED",
-          })),
-    });
+    // v0.7.4 step 1 (SPEC_V0.7.4.md §2) — evaluations moved their
+    // PUBLISHED-lock to a single top-level `evaluationStatus` field
+    // (publish is now atomic across an evaluation's whole roster, so
+    // there's no per-row variance left to represent); exams are
+    // untouched this step and still carry a per-row `status` (subject-
+    // level, can genuinely vary row to row). Narrowed on `grid` itself
+    // (not a hoisted boolean) so each branch's row type stays correct.
+    const rows = "evaluationId" in grid
+      ? grid.rows.map((row) => ({
+          studentId: row.studentId,
+          rawScore: row.rawScore,
+          isAbsent: row.isAbsent,
+          locked: isRowLocked(grid.evaluationStatus),
+        }))
+      : grid.rows.map((row) => ({
+          studentId: row.studentId,
+          rawScore: row.rawScore,
+          isAbsent: row.isAbsent,
+          locked: isRowLocked(row.status),
+        }));
+    // Deliberately NOT folding grid.locked (term-wide) in here — HYDRATE
+    // only runs ONCE per params key (see the guard above, by design, to
+    // protect in-progress edits from a later cache update), so anything
+    // baked in at hydrate time would go stale the moment an unlock/relock
+    // changes grid.locked without a full remount. Term-wide lock is
+    // instead read LIVE from gridQuery.data on every render (see
+    // ScoreEntryGrid) — PUBLISHED-lock now tracks the server reactively
+    // too (see the SYNC_LOCKS effect below), but starts here, at hydrate.
+    dispatch({ type: "HYDRATE", rows });
+    prevLockedRef.current = new Map(rows.map((row) => [row.studentId, row.locked]));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [grid, params.classArmId, params.subjectId, entryId(params), params.termId]);
+
+  // v0.9.1 (docs/DECISIONS.md) — found in the v0.9 walk: a grid left open
+  // across an Unpublish stayed locked until a reload, and across a
+  // Publish stayed editable until a save 409'd. HYDRATE only ever runs
+  // once per params key (by design, see above), so it can't be the thing
+  // that reacts here. This effect is declared AFTER the HYDRATE effect —
+  // load-bearing, see prevLockedRef's own comment above — and is keyed on
+  // a per-row computed lock signature (string), not on `grid` itself, so
+  // it does NOT fire on every grid refetch/update, only when some row's
+  // actual PUBLISHED-vs-not answer changes. Dispatches ONLY the rows whose
+  // computed value differs from prevLockedRef, so an unrelated row
+  // changing (e.g. a different exam-track student being approved) can
+  // never be mistaken for THIS row changing — protects a cell a 409 just
+  // locked reactively from being cleared by a refetch that doesn't
+  // actually concern it (see use-score-entry-save-queue.test.tsx).
+  const lockSignature = !grid
+    ? null
+    : "evaluationId" in grid
+      ? `eval:${grid.evaluationStatus}`
+      : `exam:${grid.rows.map((row) => `${row.studentId}:${row.status}`).join(",")}`;
+
+  useEffect(() => {
+    if (!grid) return;
+    const computed = "evaluationId" in grid
+      ? grid.rows.map((row) => ({ studentId: row.studentId, locked: isRowLocked(grid.evaluationStatus) }))
+      : grid.rows.map((row) => ({ studentId: row.studentId, locked: isRowLocked(row.status) }));
+    const changedRows = computed.filter((row) => prevLockedRef.current.get(row.studentId) !== row.locked);
+    if (changedRows.length === 0) return;
+    dispatch({ type: "SYNC_LOCKS", rows: changedRows });
+    for (const row of changedRows) {
+      prevLockedRef.current.set(row.studentId, row.locked);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lockSignature]);
 
   const debounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const maxWaitTimer = useRef<ReturnType<typeof setTimeout> | null>(null);

@@ -1,11 +1,13 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import { screen, waitFor, cleanup, act, fireEvent, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import type { EvaluationScoresResponse, SaveEvaluationScoresResponse } from "@scholametric/shared";
-import { renderWithProviders } from "../../test/render-with-providers";
+import type { EvaluationScoresResponse, ExamScoresResponse, SaveEvaluationScoresResponse } from "@scholametric/shared";
+import { renderWithProviders, createTestQueryClient } from "../../test/render-with-providers";
 import { authStore } from "../../lib/auth-store";
 import { apiRequest, ApiError } from "../../lib/api-client";
 import { ScoreEntryGrid } from "./ScoreEntryGrid";
+import { evaluationScoresQueryKey } from "./use-evaluation-scores";
+import { examScoresQueryKey } from "./use-exam-scores";
 
 vi.mock("../../lib/api-client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../lib/api-client")>();
@@ -37,6 +39,23 @@ const GRID: EvaluationScoresResponse = {
 // status), so the "already-published, locked from load" scenario is a
 // separate whole-grid fixture, not one mixed-status row inside GRID.
 const PUBLISHED_GRID: EvaluationScoresResponse = { ...GRID, evaluationStatus: "PUBLISHED" };
+
+// v0.9.1 (docs/DECISIONS.md) — exam track for the SYNC_LOCKS "both tracks"
+// coverage test: unlike evaluations, status is genuinely per-row here.
+const EXAM_PARAMS = { classArmId: "arm1", subjectId: "sub1", examId: "exam1", termId: "term1" };
+const EXAM_GRID: ExamScoresResponse = {
+  classArmId: "arm1",
+  subjectId: "sub1",
+  examId: "exam1",
+  termId: "term1",
+  termClosed: false,
+  locked: false,
+  unlockReason: null,
+  rows: [
+    { studentId: "s1", firstName: "Ada", lastName: "Bello", admissionNumber: "SUN/0001", rawScore: null, isAbsent: false, status: "DRAFT" },
+    { studentId: "s2", firstName: "Bola", lastName: "Coker", admissionNumber: "SUN/0002", rawScore: null, isAbsent: false, status: "DRAFT" },
+  ],
+};
 
 function savedResponse(scores: { studentId: string; rawScore: number | null; isAbsent?: boolean }[]): SaveEvaluationScoresResponse {
   return {
@@ -546,6 +565,160 @@ describe("ScoreEntryGrid", () => {
 
       renderWithProviders(<ScoreEntryGrid params={PARAMS} canManageTermLock={true} />);
       expect(await screen.findByRole("button", { name: "Relock" })).toBeInTheDocument();
+    });
+  });
+
+  // v0.9.1 (docs/DECISIONS.md) — found in the v0.9 walk: a grid left open
+  // across an Unpublish stayed locked until a reload, and across a
+  // Publish stayed editable until a save 409'd. These push a NEW grid
+  // into the EXISTING query-cache entry (not a remount, not a second
+  // mockedApiRequest response) so each test proves the open page itself
+  // reacts, matching how a publish/unpublish from another tab or a
+  // sibling action on the same page would actually show up here.
+  describe("SYNC_LOCKS — tracks a publish/unpublish on an already-open grid", () => {
+    it("Unpublish: cells become editable immediately, no reload, values preserved (acceptance 1)", async () => {
+      const queryClient = createTestQueryClient();
+      const published: EvaluationScoresResponse = { ...PUBLISHED_GRID, rows: [{ ...PUBLISHED_GRID.rows[0], rawScore: 88 }, PUBLISHED_GRID.rows[1], PUBLISHED_GRID.rows[2]] };
+      mockedApiRequest.mockImplementation(async (path, options) => {
+        if (path === "/api/v1/grades/evaluation-scores" && (options as { method?: string })?.method !== "PUT") return published;
+        throw new Error("unexpected call");
+      });
+      renderWithProviders(<ScoreEntryGrid params={PARAMS} canManageTermLock={false} />, { queryClient });
+      expect(await screen.findByLabelText("Score for Ada Bello")).toBeDisabled();
+      expect(screen.getByLabelText("Score for Ada Bello")).toHaveValue("88");
+
+      act(() => {
+        queryClient.setQueryData<EvaluationScoresResponse>(evaluationScoresQueryKey(PARAMS), { ...published, evaluationStatus: "DRAFT" });
+      });
+
+      await waitFor(() => expect(screen.getByLabelText("Score for Ada Bello")).not.toBeDisabled());
+      expect(screen.getByLabelText("Score for Ada Bello")).toHaveValue("88"); // untouched by the sync
+    });
+
+    it("Publish: cells lock immediately, no reload (acceptance 2)", async () => {
+      const queryClient = createTestQueryClient();
+      mockedApiRequest.mockImplementation(async (path, options) => {
+        if (path === "/api/v1/grades/evaluation-scores" && (options as { method?: string })?.method !== "PUT") return GRID;
+        throw new Error("unexpected call");
+      });
+      renderWithProviders(<ScoreEntryGrid params={PARAMS} canManageTermLock={false} />, { queryClient });
+      expect(await screen.findByLabelText("Score for Ada Bello")).not.toBeDisabled();
+
+      act(() => {
+        queryClient.setQueryData<EvaluationScoresResponse>(evaluationScoresQueryKey(PARAMS), { ...GRID, evaluationStatus: "PUBLISHED" });
+      });
+
+      await waitFor(() => expect(screen.getByLabelText("Score for Ada Bello")).toBeDisabled());
+      expect(screen.getByLabelText("Score for Bola Coker")).toBeDisabled();
+    });
+
+    it("a pending (typed, unsaved) edit survives a Publish pushed into the cache mid-edit (acceptance 3)", async () => {
+      const queryClient = createTestQueryClient();
+      mockedApiRequest.mockImplementation(async (path, options) => {
+        const method = (options as { method?: string })?.method;
+        if (path === "/api/v1/grades/evaluation-scores" && method !== "PUT") return GRID;
+        if (path === "/api/v1/grades/evaluation-scores" && method === "PUT") {
+          // A real fetch always yields to a real I/O tick before resolving
+          // — without this, a purely-microtask-resolving mock can starve
+          // the save queue's own retry recursion of the macrotask boundary
+          // React needs to flush stateRef's effect between attempts,
+          // turning its normal "stranded during flight" re-check into a
+          // true infinite loop (same gotcha already documented in
+          // use-score-entry-save-queue.test.tsx's mockFetchSequence —
+          // found the hard way here too, as an OOM).
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          const body = options as unknown as { body: { scores: { studentId: string; rawScore: number | null }[] } };
+          return savedResponse(body.body.scores);
+        }
+        throw new Error("unexpected call");
+      });
+      const user = userEvent.setup();
+      // Debounce long enough that the edit is still "pending" when the
+      // Publish lands (the case this test means to exercise), but short
+      // enough to drain for real before the test ends — see the comment
+      // on the final waitFor below for why that drain is NOT optional.
+      renderWithProviders(<ScoreEntryGrid params={PARAMS} canManageTermLock={false} saveQueueTiming={{ debounceMs: 300, maxWaitMs: 2000 }} />, { queryClient });
+
+      const input = await screen.findByLabelText("Score for Ada Bello");
+      await user.type(input, "7");
+      expect(input).not.toBeDisabled();
+
+      act(() => {
+        queryClient.setQueryData<EvaluationScoresResponse>(evaluationScoresQueryKey(PARAMS), { ...GRID, evaluationStatus: "PUBLISHED" });
+      });
+
+      // s2 had nothing in flight — locks immediately like any other idle cell.
+      await waitFor(() => expect(screen.getByLabelText("Score for Bola Coker")).toBeDisabled());
+      // s1 was mid-edit — left alone, not force-locked out from under the
+      // typed value.
+      expect(screen.getByLabelText("Score for Ada Bello")).not.toBeDisabled();
+      expect(screen.getByLabelText("Score for Ada Bello")).toHaveValue("7");
+
+      // Drain s1's pending edit before the test ends. The "flush on
+      // unmount" effect fires on RTL's auto-cleanup regardless, but a
+      // dispatch into an already-unmounting component is silently
+      // dropped by React — if the cell is STILL "pending" at that point,
+      // it can never clear, and attemptFlush's own stranded-retry check
+      // (see use-score-entry-save-queue.ts) recurses on itself forever.
+      // Pre-existing behavior, not something this change introduced —
+      // just something this specific test can trigger if it doesn't wait
+      // the edit out first (found the hard way: an earlier version of
+      // this test OOM'd the whole run).
+      await waitFor(() => expect(screen.getByLabelText("Saved")).toBeInTheDocument(), { timeout: 3000 });
+    });
+
+    it("a reactively-locked row (409 lockedStudentIds) is not cleared by an unrelated cache update (acceptance 4)", async () => {
+      const queryClient = createTestQueryClient();
+      mockedApiRequest.mockImplementation(async (path, options) => {
+        const method = (options as { method?: string })?.method;
+        if (path === "/api/v1/grades/evaluation-scores" && method !== "PUT") return GRID;
+        if (path === "/api/v1/grades/evaluation-scores" && method === "PUT") {
+          throw new ApiError(409, {
+            statusCode: 409,
+            message: "Cannot save scores: this subject's result is already PUBLISHED for 1 student(s) — unpublish first.",
+            error: "Conflict",
+            path: "",
+            timestamp: "",
+            lockedStudentIds: ["s1"],
+          });
+        }
+        throw new Error("unexpected call");
+      });
+      const user = userEvent.setup();
+      renderWithProviders(<ScoreEntryGrid params={PARAMS} canManageTermLock={false} saveQueueTiming={{ debounceMs: 20, maxWaitMs: 500 }} />, { queryClient });
+
+      await user.type(await screen.findByLabelText("Score for Ada Bello"), "10");
+      await waitFor(() => expect(screen.getByLabelText("Score for Ada Bello")).toBeDisabled());
+
+      // The cache still reads DRAFT for this evaluation (hasn't refetched
+      // since the reactive lock) — an unrelated cache write (e.g. from
+      // some other query invalidation on the page) must not clear it.
+      act(() => {
+        queryClient.setQueryData<EvaluationScoresResponse>(evaluationScoresQueryKey(PARAMS), { ...GRID });
+      });
+
+      expect(screen.getByLabelText("Score for Ada Bello")).toBeDisabled();
+    });
+
+    it("exam track: a per-row status flip to PUBLISHED locks just that row's cell, without a reload (acceptance 5, both tracks)", async () => {
+      const queryClient = createTestQueryClient();
+      mockedApiRequest.mockImplementation(async (path, options) => {
+        if (path === "/api/v1/exams/scores" && (options as { method?: string })?.method !== "PUT") return EXAM_GRID;
+        throw new Error("unexpected call");
+      });
+      renderWithProviders(<ScoreEntryGrid params={EXAM_PARAMS} canManageTermLock={false} />, { queryClient });
+      expect(await screen.findByLabelText("Score for Ada Bello")).not.toBeDisabled();
+      expect(screen.getByLabelText("Score for Bola Coker")).not.toBeDisabled();
+
+      act(() => {
+        queryClient.setQueryData<ExamScoresResponse>(examScoresQueryKey(EXAM_PARAMS), {
+          ...EXAM_GRID,
+          rows: [{ ...EXAM_GRID.rows[0], status: "PUBLISHED" }, EXAM_GRID.rows[1]],
+        });
+      });
+
+      await waitFor(() => expect(screen.getByLabelText("Score for Ada Bello")).toBeDisabled());
+      expect(screen.getByLabelText("Score for Bola Coker")).not.toBeDisabled(); // unrelated row, untouched
     });
   });
 });

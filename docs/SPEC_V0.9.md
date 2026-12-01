@@ -8,16 +8,16 @@
 
 | # | Item | Verdict | Why |
 |---|------|---------|-----|
-| A | Test-DB reset + e2e flake class | **IN (priority 1)** | Trust in the suite is the point of this version. |
-| B | School-local "today" (WAT) | **IN (priority 2)** | Real user-facing bug, nightly window, grows with every date rule added. |
-| C | `/auth/me` double-fetch (`staleTime`) | **IN** | One-line fix, root cause already documented (DECISIONS, v0.8.5 Step 3). |
-| D | Repo hygiene (stray `*.diff`) | **IN** | Trivial; stops recurring. |
-| E1 | `students.service.findOne` has no teacher scoping | **IN — needs your call (Q3)** | Within-school PII exposure; small fix. Only product-visible change besides B. |
-| E2 | `maxScore` form round-trip | **CLOSE as obsolete (verify)** | Was about assessment *components*, which v0.7 deleted. Remaining `maxScore` in the code is the grade-boundary band cap (`schema.prisma:817`), a different field. Step 5 greps to confirm, then closes the line. |
-| E3 | "zero requires_approval components can't leave DRAFT" | **CLOSE as obsolete** | Same reason (components gone). |
-| E4 | `grade-boundaries.e2e` tenant-mutation hygiene | **IN, folded into A** | Same class as the stale-state problem. |
+| A | Test-DB reset + e2e flake class | **DONE** (2a `cfbd969`; flake class closed on CI evidence, residual local hang → v0.9.1) | Trust in the suite is the point of this version. |
+| B | School-local "today" (WAT) | **DONE** (`de9b140` backend + shared, `8e26f1a` frontend + CI timezone steps) | Real user-facing bug, nightly window, grows with every date rule added. |
+| C | `/auth/me` double-fetch (`staleTime`) | **DONE** (`85b1f38`, incl. session-boundary cache clearing) | One-line fix, root cause already documented (DECISIONS, v0.8.5 Step 3). |
+| D | Repo hygiene (stray `*.diff`) | **DONE** (`85b1f38`, 13 files removed) | Trivial; stops recurring. |
+| E1 | `students.service.findOne` has no teacher scoping | **DONE** (`39e9433`; rule approved via Q3) | Within-school PII exposure; small fix. Only product-visible change besides B. |
+| E2 | `maxScore` form round-trip | **CLOSED, verified obsolete** (`85b1f38`) | Was about assessment *components*, which v0.7 deleted. Remaining `maxScore` in the code is the grade-boundary band cap (`schema.prisma:817`), a different field. Step 5 greps to confirm, then closes the line. |
+| E3 | "zero requires_approval components can't leave DRAFT" | **CLOSED, verified obsolete** (`85b1f38`) | Same reason (components gone). |
+| E4 | `grade-boundaries.e2e` tenant-mutation hygiene | **DONE** (in `cfbd969`) | Same class as the stale-state problem. |
 | E5 | SPEC §2.3 post-publish editability; teacher report-card historical-term picker | **DEFER** | Product decisions, not hardening. Stay in DECISIONS. |
-| F | Advisory-lock waits hold pool connections (cross-tenant starvation) | **IN (added after Step 1 diagnostics)** | Found by the flake diagnostics; potential production defect. See §2b. |
+| F | Advisory-lock waits hold pool connections (cross-tenant starvation) | **DONE** (`b0f2b3f`, `315ca3f`, `2ff6923`; row-lock gap `4e2c413`) | Found by the flake diagnostics; potential production defect. See §2b. |
 
 ## 2. Item A — Deterministic tests
 
@@ -112,13 +112,13 @@ Original criteria:
 
 ## 7. Build steps (one theme, plan → approve → build → PROVE → commit → push → diff review)
 
-1. **A diagnostics** (DONE, commit 34c4c60 + corrections). Findings-only.
-2. **2a: test infrastructure** (DONE, commit cfbd969): drop/recreate per run with a unit-tested guard, `grade-boundaries` cleanup, N+1 warm-up.
-3. **2b: lock/pool fix (Item F)** per §2b. Plan first; build after approval.
-4. **B backend + shared helper** with boundary and multi-`TZ` tests.
-5. **B frontend** + the non-UTC CI step.
-6. **C, D, E1, E2/E3 closure** (small items; E1 may split off as its own commit).
-7. **Fresh-stack acceptance run** (all §2 / §2b / §3 criteria, plus a manual 00:30-WAT scenario by setting the system clock or injecting `now`) + your walk + tag **v0.9.0**.
+1. **A diagnostics**: DONE (`34c4c60` + corrections). Findings-only.
+2. **2a test infrastructure**: DONE (`cfbd969`).
+3. **2b lock/pool fix (Item F)**: DONE (`b0f2b3f`, `315ca3f`, `2ff6923`; results `11141a5`).
+4. **2c** diagnostics (`631d204`), row-lock gap + refresh-failure logout bug (`4e2c413`), school-local today backend + shared helper (`de9b140`), review fixes (`a3b4a79`, `7dc22fc`), `--runInBand` warning (`782d861`): DONE.
+5. **B frontend** + the two non-UTC CI steps (Kiritimati UTC+14, Pago Pago UTC-11): DONE (`8e26f1a`). Scope grew once, approved: `formatDate()`/`formatDateTime()` had the same bug class and were fixed centrally.
+6. **C, D, E1, E2/E3 closure**: DONE (`85b1f38`, `39e9433`).
+7. **Fresh-stack acceptance walk** (`WALK_V0.9.md`: a live 00:30-WAT scenario, held-lock 409 UX with auto-retry, reload while the server is busy, teacher scoping, one `/auth/me`) + tag **v0.9.0**: DONE 2026-12-01 (all 12 sign-off rows PASS; see `WALK_V0.9.md`). Tag **v0.9.0** after the docs commit.
 
 Order rationale: A first, because every later step's PROVE depends on a trustworthy suite.
 
@@ -130,3 +130,21 @@ New features; production deploy config (cookie `SameSite=None` and the CORS orig
 - **Q2 (`isPeriodTimePast`):** include the one-hour-late "Replace" fix in this version? It's the same root cause and uses the same helper, but it is a small visible change: the button disappears 1 hour earlier than today. (Recommended: yes.)
 - **Q3 (teacher → student profile):** is "a teacher sees only students in classes they teach" the right rule? Or do teachers need to look up any student in the school (e.g. by admission number)? If so, we keep list/search open and scope only the detail view.
 - **Q4 (flake bar):** is "15 clean local runs + 5 clean CI runs" the right bar, or do you want a harder one?
+
+## 10. Closeout (as of 2026-12-01, walk passed)
+
+**User-visible behaviour changes in v0.9** (for the release note and the walk):
+- Dates and "today" are school-local (Africa/Lagos) everywhere: lesson and homework date rules, date pickers, relative due-date labels, and displayed dates and timestamps.
+- The timetable "Replace" button disappears at the real end of the period (WAT), one hour earlier than before.
+- A save that collides with another save on the same record now returns a clear, retryable 409 ("another save in progress"), or a 503 "server busy" when the pool is saturated, instead of hanging. The grade-grid save queue retries automatically.
+- A failed silent refresh no longer logs the user out unless the server definitively rejects the session (401). A busy server on page reload shows "Server busy" with a Retry button, never the login page.
+- A teacher can open and list only students whose current class they teach. With no current session, a teacher's student list is empty by design.
+
+**Carried to v0.9.1 (BACKLOG):**
+- Local-only e2e hangs (Node idle at 0% CPU, no DB connections). Evidence so far: at least one was macOS suspension. Suspects still open: process throttling and the Step 1 `psql` reporter. Plan: capture a live stack at the moment of a hang.
+- The unexplained "401/404 on a request that should succeed" shape: zero correlation with pool errors, reproduced on a clean DB, cause unknown. Capture response bodies if it recurs.
+- The identity of the field lock holder that sat idle-in-transaction for 20+ minutes (recorded, not required for the fix).
+- **DONE** (2026-12-01, `use-score-entry-save-queue.ts` + tests). ~~Score grid stays locked after an Unpublish until the page is reloaded (found in the walk; pre-existing from v0.7.4).~~ Fixed via a `prevLocked`-ref transition-tracking effect, declared immediately after `HYDRATE`, that re-syncs each cell's lock state the moment the server's `evaluationStatus`/row `status` actually changes — no reload needed, in either direction (Publish and Unpublish). Shares one `isRowLocked` helper with `HYDRATE`; still **PUBLISHED-only**. The backend's exam-track write lock additionally blocks `PENDING_APPROVAL` (`exams.service.ts`) — this sync does not proactively reflect that status, same gap `HYDRATE` already had; a teacher can still type into a `PENDING_APPROVAL` exam cell, and only discovers the block reactively via the existing `lockedStudentIds` 409 on save. Left alone deliberately (web-only, no API change, mirror `HYDRATE`'s existing computation) — new BACKLOG candidate if this needs proactive locking too.
+- `HomeworkFormDialog`: React duplicate-key warning in the attachments list (line 153: `homework.attachments` and `sessionAttachments` can overlap). De-dupe by id. Cosmetic.
+
+**Acceptance evidence:** the fresh-stack walk passed on 2026-12-01 (12 of 12 sign-off rows). CI base rate on `main` before this version was 0/50 backend e2e failures; CI is green on every v0.9 commit through `39e9433`, including both timezone reruns. The original "15 clean local runs" bar was replaced as described in §2.
