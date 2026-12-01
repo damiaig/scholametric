@@ -9107,9 +9107,9 @@ test run before being traced (`FLUSH_LOOP_DETECTED` guard, `sample`-style iterat
 debugger). Fixed in the test (drain the pending cell for real before it ends, and give the save
 mock the same artificial I/O delay `use-score-entry-save-queue.test.tsx`'s `mockFetchSequence`
 already uses, for the same documented reason). The underlying fragility in `attemptFlush` itself
-is untouched — out of scope here, not asked for, and the existing behavior (a cell stranded at a
-real unmount just sits, it does not visibly loop in production) is not worse than before this
-change. Logged in the SPEC_V0.9.md v0.9.1 carry-over list.
+is untouched — out of scope here, not asked for. **Correction, same day:** the claim that this
+"does not visibly loop in production" was wrong — see the next entry below, which found and
+fixed exactly that. Logged in the SPEC_V0.9.md v0.9.1 carry-over list.
 
 Live-stack check (acceptance 1 and 2): fresh `docker-compose up` (migrations + seed run
 manually — the `api` image's `CMD` is `start:dev` only, no bundled migrate/seed step), publish
@@ -9118,3 +9118,66 @@ browser — both passed, no reload.
 
 `pnpm --filter web typecheck && lint && test`: green (89/89 files, 620/620 tests — 11 new).
 Committed, not pushed pending diff review.
+
+## 2026-12-01 — v0.9.1: stop the save-queue re-flush loop after unmount (`use-score-entry-save-queue.ts`)
+
+**Confirmed real, not a test artifact** (asked explicitly before fixing). Minimal repro,
+standalone, no SYNC_LOCKS/publish/`ScoreEntryGrid` involved: type a score (→ `"pending"`),
+unmount inside the 600ms default debounce window (= clicking to any other page before the
+debounce fires — a routine interaction), wait 2 real seconds doing nothing else. Result: dozens
+of duplicate `PUT` requests, still climbing, never converging — a user who types a score and
+immediately navigates away puts the grid into this state, hammering the API with repeat writes
+to that evaluation for as long as the browser tab's JS keeps running (an SPA route change does
+not stop it; the hook has no page-lifetime boundary of its own).
+
+**Root cause:** `stateRef.current` is kept in sync by `useEffect(() => { stateRef.current =
+state }, [state])` — which only runs when the component actually re-renders. Once unmounted,
+React never renders it again, so `stateRef.current` freezes at whatever it was at the last real
+render. `attemptFlush`'s "stranded during flight" re-check reads that same frozen snapshot after
+every attempt; if it was `"pending"` at the moment of unmount, it reads `"pending"` forever
+(not because anything is still pending, but because the value can never change again), and calls
+itself again — a genuine infinite loop, not a hang, independent of network outcome.
+
+**Fix — a `disposedRef`, not a stateRef-sync change.** Rejected alternative: making `stateRef`
+update synchronously (inside a reducer wrapper) instead of via a post-render effect. That still
+doesn't fix anything here — the bug isn't a *timing* gap between dispatch and the sync effect,
+it's that the component can never render again at all, so no amount of making the EXISTING
+"the component produces another update" mechanism faster closes the gap. A `disposedRef`
+(`useRef(false)`) names the actual condition directly: reset to `false` in the body of a
+`useEffect(() => { disposedRef.current = false; return () => { disposedRef.current = true; }; },
+[])`, not just at `useRef` declaration — StrictMode double-invokes this effect once on mount in
+development (mount → cleanup → mount again) specifically to catch a flag that isn't reset on the
+real mount; without resetting inside the effect body too, that simulated cleanup would leave it
+stuck `true` for the component's entire real lifetime. Guarded three re-entrant call sites:
+`attemptFlush`'s stranded-recheck, and the `setTimeout` callbacks inside `scheduleFlush` (both
+the debounce and max-wait timers) and `scheduleRetry` — a debounce/retry timer armed before
+unmount can still fire after, same disposed-component problem, different entry point.
+
+The unmount-triggered call itself (the pre-existing "flush on unmount" cleanup effect) is left
+**unguarded** — it is what sends the teacher's last keystroke, so it must still fire once even
+though `disposedRef` is already `true` by the time it runs. An earlier draft of this comment
+claimed the two unmount-cleanup effects' relative declaration order was load-bearing; it is not
+(React runs unmount cleanups in declaration order, and the entry call never checks `disposedRef`
+either way) — corrected before committing.
+
+**Trade-off, stated plainly:** before this fix, a save that failed at unmount would retry
+forever (bad: hammers the server, but eventually consistent if the transient failure cleared).
+After this fix, the one unmount-triggered save attempt is final — if it fails (a 409, a network
+blip), there is no retry, and that edit is lost. Not fixed here (would need e.g. a durable queue
+or a beacon-style send-and-forget, well beyond "stop the loop"); the existing `beforeunload`
+warning only covers a full page close/reload, not an in-app route change.
+
+**Tests** (`use-score-entry-save-queue.test.tsx`), written and run red against the unfixed code
+first: (1) unmount inside the debounce window → exactly one `PUT` (was 40, in isolation, not
+cross-test contamination — confirmed by re-running it alone); (2) that one save 409s retryably →
+no further `PUT`s (was 39, alone). A third, StrictMode test — type a score, let a retryable 409
+resolve, confirm the scheduled retry still fires and succeeds (`disposedRef` correctly resets to
+`false` after StrictMode's simulated remount, not stuck `true`) — already passed on the unfixed
+code *in isolation* (2 calls, as expected: it never unmounts, so it wasn't exercising this bug);
+it only showed red (15 calls) when run together with (1) and (2), because those two have
+genuinely never-terminating loops on unfixed code that were still live in the background and
+bled into its fetch mock. Re-ran all three together after the fix to confirm that contamination
+is gone too (12/12 in the file, 623/623 web-wide).
+
+`pnpm --filter web typecheck && lint && test`: green. Committed separately, not pushed pending
+diff review.

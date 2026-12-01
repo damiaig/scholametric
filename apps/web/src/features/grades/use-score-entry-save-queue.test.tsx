@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import type { ReactNode } from "react";
+import { StrictMode, type ReactNode } from "react";
 import { renderHook, waitFor, act } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import type { EntryParams } from "./score-entry-track";
@@ -357,5 +357,123 @@ describe("useScoreEntrySaveQueue — 409 body handling", () => {
     // The scheduled retry (errorRetryMs: 20) fires on its own and succeeds
     // against the second mocked response, with no further user action.
     await waitFor(() => expect(result.current.cells.get("s1")?.status).toBe("saved"), { timeout: 2000 });
+  });
+});
+
+// v0.9.1 (docs/DECISIONS.md) — a cell left "pending" at the moment this
+// hook's component unmounts (a teacher typing a score, then clicking away
+// before the debounce fires) used to loop forever: stateRef freezes at
+// whatever it was at the last real render once unmounted (the effect that
+// keeps it in sync can never run again), so attemptFlush's own "stranded
+// during flight" re-check saw the SAME frozen "pending" cell on every
+// pass and called itself again — a tight loop making a real network call
+// each time, for as long as the tab's JS kept running. Found as an OOM
+// while writing an unrelated SYNC_LOCKS test; unrelated to that feature.
+function mockCountingFetch(status: number, body: unknown, delayMs = 50) {
+  let count = 0;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => {
+      count++;
+      // A real fetch always yields to a real I/O tick — matches every
+      // other mock in this file; without it a microtask-only loop can
+      // look artificially bounded in a way production traffic wouldn't.
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      return { ok: status >= 200 && status < 300, status, json: async () => body } as Response;
+    }),
+  );
+  return () => count;
+}
+
+const SAVED_S1 = {
+  classArmId: PARAMS.classArmId,
+  subjectId: PARAMS.subjectId,
+  evaluationId: PARAMS.evaluationId,
+  termId: PARAMS.termId,
+  savedCount: 1,
+  rows: [{ studentId: "s1", rawScore: 85, isAbsent: false, totalScore: 85, autoGrade: "A1", finalGrade: "A1", status: "DRAFT" }],
+};
+
+const RETRYABLE_409 = {
+  statusCode: 409,
+  message: "Another save for this record is already in progress. Please try again in a moment.",
+  error: "Conflict",
+  path: "",
+  timestamp: "t",
+  retryable: true,
+};
+
+describe("useScoreEntrySaveQueue — stop the re-flush loop after unmount", () => {
+  it("unmount inside the debounce window sends the pending edit exactly once, not a re-flush loop", async () => {
+    const getCount = mockCountingFetch(200, SAVED_S1);
+    const queryClient = createTestQueryClient();
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+    // No timing override -- the real production debounce (600ms default)
+    // is what a teacher actually experiences when clicking away mid-type.
+    const { result, unmount } = renderHook(() => useScoreEntrySaveQueue(PARAMS, GRID), { wrapper });
+
+    act(() => result.current.onCellEdit("s1", 85));
+    expect(result.current.cells.get("s1")?.status).toBe("pending");
+
+    unmount(); // the user navigates away well inside the 600ms window
+
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+
+    expect(getCount()).toBe(1);
+  });
+
+  it("if that one unmount-time save 409s retryably, no further PUTs fire from the unmounted hook", async () => {
+    const getCount = mockCountingFetch(409, RETRYABLE_409);
+    const queryClient = createTestQueryClient();
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+    const { result, unmount } = renderHook(() => useScoreEntrySaveQueue(PARAMS, GRID), { wrapper });
+
+    act(() => result.current.onCellEdit("s1", 85));
+    unmount();
+
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+
+    expect(getCount()).toBe(1);
+  });
+
+  it("StrictMode: a save still fires exactly once end to end, and the retry path still works afterward (the disposed flag isn't stuck true)", async () => {
+    const responses = [{ status: 409, body: RETRYABLE_409 }, { status: 200, body: SAVED_S1 }];
+    let count = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        const response = responses[Math.min(count, responses.length - 1)];
+        count++;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        return { ok: response.status >= 200 && response.status < 300, status: response.status, json: async () => response.body } as Response;
+      }),
+    );
+    const queryClient = createTestQueryClient();
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+      </StrictMode>
+    );
+    // StrictMode double-invokes this hook's effects on mount (mount ->
+    // cleanup -> mount again) in development, specifically to catch a
+    // disposed-style flag that isn't reset on the real mount.
+    const { result } = renderHook(
+      () => useScoreEntrySaveQueue(PARAMS, GRID, { debounceMs: 20, maxWaitMs: 200, errorRetryMs: 50 }),
+      { wrapper },
+    );
+
+    act(() => result.current.onCellEdit("s1", 85));
+
+    // First attempt 409s retryably...
+    await waitFor(() => expect(result.current.cells.get("s1")?.error).toBe(RETRYABLE_409.message), { timeout: 1500 });
+    // ...and the scheduled retry still fires and succeeds on its own --
+    // if disposedRef were stuck true from StrictMode's simulated
+    // cleanup, this would time out instead.
+    await waitFor(() => expect(result.current.cells.get("s1")?.status).toBe("saved"), { timeout: 1500 });
+    expect(count).toBe(2); // exactly one failed attempt, one successful retry -- no duplicates
   });
 });

@@ -419,6 +419,28 @@ export function useScoreEntrySaveQueue(
     [queryClient],
   );
 
+  // v0.9.1 (docs/DECISIONS.md) — true once this hook's owning component
+  // has unmounted. `stateRef.current` freezes at whatever it was at the
+  // last real render once that happens (the effect that keeps it in sync
+  // can never run again, since there's no more rendering) — so without
+  // this flag, attemptFlush's own "stranded during flight" re-check below
+  // would see the SAME frozen cell forever and keep calling itself, a
+  // genuine infinite loop making a real network call every pass, not a
+  // hang (found as an OOM, unrelated to the SYNC_LOCKS test it surfaced
+  // in). Reset to false in the SAME effect that flips it true on
+  // cleanup, not just a useRef(false) at declaration — StrictMode
+  // double-invokes this effect on mount in development (mount -> cleanup
+  // -> mount again) specifically to catch a flag that isn't reset on the
+  // real mount; without the reset here, that simulated cleanup would
+  // leave this stuck true for the component's entire real lifetime.
+  const disposedRef = useRef(false);
+  useEffect(() => {
+    disposedRef.current = false;
+    return () => {
+      disposedRef.current = true;
+    };
+  }, []);
+
   const attemptFlush = useCallback(async () => {
     if (flushInFlightRef.current) return;
     const pending = [...stateRef.current.entries()]
@@ -449,7 +471,12 @@ export function useScoreEntrySaveQueue(
       // would bypass that backoff and hammer the server on a persistent
       // failure.
       const strandedDuringFlight = [...stateRef.current.entries()].some(([, cell]) => cell.status === "pending");
-      if (strandedDuringFlight) void attemptFlush();
+      // Only re-enter while still mounted — see disposedRef's own comment
+      // above. The unmount-triggered call (the cleanup effect below) is
+      // deliberately left UNGUARDED: it's what sends the teacher's last
+      // keystroke, so it must still fire that one time even though
+      // disposedRef is already true by the moment it runs.
+      if (strandedDuringFlight && !disposedRef.current) void attemptFlush();
     }
   }, [clearTimers, sendBatch]);
 
@@ -457,6 +484,7 @@ export function useScoreEntrySaveQueue(
     (delayMs: number) => {
       if (debounceTimer.current) clearTimeout(debounceTimer.current);
       debounceTimer.current = setTimeout(() => {
+        if (disposedRef.current) return;
         void attemptFlush();
       }, delayMs);
     },
@@ -466,11 +494,13 @@ export function useScoreEntrySaveQueue(
   const scheduleFlush = useCallback(() => {
     if (debounceTimer.current) clearTimeout(debounceTimer.current);
     debounceTimer.current = setTimeout(() => {
+      if (disposedRef.current) return;
       void attemptFlush();
     }, DEBOUNCE_MS);
     if (!maxWaitTimer.current) {
       maxWaitTimer.current = setTimeout(() => {
         maxWaitTimer.current = null;
+        if (disposedRef.current) return;
         void attemptFlush();
       }, MAX_WAIT_MS);
     }
@@ -499,6 +529,11 @@ export function useScoreEntrySaveQueue(
   );
 
   // Flush whatever's pending on unmount / navigating away from the grid.
+  // This entry call is intentionally UNGUARDED by disposedRef — it must
+  // still fire once no matter which of this hook's two unmount-cleanup
+  // effects React happens to run first (their relative order doesn't
+  // matter here: this call doesn't check disposedRef, and disposedRef's
+  // own effect, above, only ever gates RE-entrant calls made later).
   useEffect(() => {
     return () => {
       void attemptFlush();
