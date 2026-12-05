@@ -5,6 +5,7 @@ import { ChangePasswordRoute } from "./app/ChangePasswordRoute";
 import { ProtectedLayout } from "./app/ProtectedLayout";
 import { RequireSchoolAdmin } from "./app/RequireSchoolAdmin";
 import { RequireGradesAccess } from "./app/RequireGradesAccess";
+import { RequireBursarAccess } from "./app/RequireBursarAccess";
 import { DashboardPage } from "./features/dashboard/DashboardPage";
 import { StudentsListPage } from "./features/students/StudentsListPage";
 import { NewStudentPage } from "./features/students/NewStudentPage";
@@ -40,6 +41,7 @@ import { MyHomeworkPage } from "./features/homework/MyHomeworkPage";
 import { LessonLandingPage } from "./features/lessons/LessonLandingPage";
 import { LessonClassPage } from "./features/lessons/LessonClassPage";
 import { MyLessonsPage } from "./features/lessons/MyLessonsPage";
+import { FeesStudentsPage } from "./features/fees/FeesStudentsPage";
 
 // Extracted from <App> (which just wraps this in <BrowserRouter>) so the
 // route-smoke test can mount the exact same route tree inside a
@@ -117,6 +119,12 @@ export function AppRoutes() {
             RequireSchoolAdmin's shape below. */}
         <Route element={<RequireGradesAccess />}>
           <Route path="/grades" element={<GradesLandingPage />} />
+        </Route>
+
+        {/* v0.10 step 1 (SPEC_V0.10.md §2/§5) — the Bursar's one screen so
+            far: a fees-only student lookup, never /students itself. */}
+        <Route element={<RequireBursarAccess />}>
+          <Route path="/fees/students" element={<FeesStudentsPage />} />
         </Route>
 
         <Route element={<RequireSchoolAdmin />}>

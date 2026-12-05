@@ -313,6 +313,21 @@ under the actor's own `schoolId`, which is right when a school user patches
 themselves but wrong when `SUPER_ADMIN` patches some other school (same
 reason the whole controller was excluded from auditing originally).
 
+### `PATCH /schools/:id/has-boarding` (v0.10 step 1, SPEC_V0.10.md §4)
+
+`PROPRIETOR` or `SCHOOL_ADMIN` only — **never** `SUPER_ADMIN`, unlike every
+field on the general `PATCH /schools/:id` above. `:id` must equal the
+caller's JWT `schoolId`, else `404`. Body: `{ hasBoarding: boolean }`.
+
+Turning it **off** while any student at the school still has
+`residency: BOARDING` is `409` with a message naming the count (e.g. "Cannot
+turn off boarding while 3 students are still marked boarding..."). This is
+the one `schools`-related route that **does** write an `audit_logs` row
+(`"school"`/`"setHasBoarding"`) — safe here, unlike the rest of this
+controller, because this route has exactly one calling context (the
+caller's own school), so the actor's `schoolId` is always correct to log
+under.
+
 ---
 
 ## School setup
@@ -658,6 +673,13 @@ column — it's recorded in the audit log's `metadata`.
 Body: `{ classArmId }`. Updates the student's enrollment for the current
 session. `404` if `classArmId` isn't in the caller's school.
 
+### `PATCH /students/:id/residency` (v0.10 step 1, SPEC_V0.10.md §4)
+
+`PROPRIETOR`/`SCHOOL_ADMIN` only — a dedicated action, same shape as
+`/withdraw`/`/transfer-class` above, not folded into the general `PATCH
+/students/:id`. Body: `{ residency: "DAY" | "BOARDING" }`. `BOARDING` is
+`400` while the school's `hasBoarding` flag is off.
+
 ---
 
 ## Guardians (v0.2 step 4, SPEC_V0.2.md §2)
@@ -784,16 +806,20 @@ mutation writes an `audit_logs` row.
 ### `GET /personnel?role=&jobTitle=&search=&page=&pageSize=`
 
 Staff list — `staff_profiles` joined with `users`. `role` filters to
-`PROPRIETOR`/`SCHOOL_ADMIN`/`TEACHER`; `jobTitle` to any `JobTitle` value.
-`search` is ILIKE against first name, last name, or email. Paginated,
-ordered by `firstName`, tiebreak `id`. Response items never include
-`passwordHash`; the resource's own id is the **user's** id (field `id`),
-with the staff profile row's id separately as `staffProfileId`.
+`PROPRIETOR`/`SCHOOL_ADMIN`/`TEACHER`/`BURSAR` (`BURSAR` added v0.10 step
+1, SPEC_V0.10.md §2); `jobTitle` to any `JobTitle` value — note `JobTitle`
+has its own, unrelated `BURSAR` member (a job-title descriptor, independent
+of the `role`; a user can have `role: BURSAR` and/or `jobTitle: BURSAR`,
+neither implies the other). `search` is ILIKE against first name, last
+name, or email. Paginated, ordered by `firstName`, tiebreak `id`. Response
+items never include `passwordHash`; the resource's own id is the **user's**
+id (field `id`), with the staff profile row's id separately as
+`staffProfileId`.
 
 ### `POST /personnel`
 
 Body: `{ email, firstName, lastName, role, jobTitle, phone?, qualification?, dateEmployed?, password }`.
-`role` must be `PROPRIETOR`/`SCHOOL_ADMIN`/`TEACHER`. Unlike the old
+`role` must be `PROPRIETOR`/`SCHOOL_ADMIN`/`TEACHER`/`BURSAR`. Unlike the old
 `/users` (and unlike reset-password below), **the caller supplies the
 password** — same shape as `POST /schools`'s admin sub-object — rather than
 the server generating one. Creates the `user` + `staff_profile` in one
@@ -810,7 +836,8 @@ Body: any of `firstName`, `lastName`, `role`, `jobTitle`, `phone`,
 
 **Response `400`**: caller attempted to change their **own** `role`, or the
 target is the school's last `PROPRIETOR`/`SCHOOL_ADMIN` and `role` would
-change them to `TEACHER`.
+change them to `TEACHER` or `BURSAR` (v0.10 step 1 — widened from
+`TEACHER`-only, same admin-less-school risk either way).
 
 **Response `404`**: `:userId` isn't a personnel record in the caller's school.
 
@@ -3043,6 +3070,67 @@ expiresAt }`.
 `getAttachmentDownloadUrlForStudent` method with the child's own resolved `classArmId` —
 no separate parent-only method, matching Homework's own precedent. **Response `200`**:
 `{ downloadUrl, expiresAt }`.
+
+---
+
+## Fees (v0.10 step 1, SPEC_V0.10.md §4/§5)
+
+Module `fees`. Step 1 scope only — schedules + the Bursar's own student lookup; no
+charges, ledger, payments, receipts, plans, or notices yet (those land in Steps 2-4).
+See `PATCH /students/:id/residency` and `PATCH /schools/:id/has-boarding` above, both
+part of this same step.
+
+### `GET /fees/students?search=&page=&pageSize=`
+
+`PROPRIETOR`, `SCHOOL_ADMIN`, or `BURSAR`. The Bursar's own, deliberately narrower
+student lookup — never a call into `StudentsService`, and the Bursar has no access to
+`GET /students` at all. **Response `200`**: `{ items: FeesStudentListItem[], total,
+page, pageSize }`, each item `{ id, firstName, lastName, admissionNumber, classArmLabel,
+residency }`.
+
+### `GET /fees/schedules?termId=&classLevelId=&residency=`
+
+`PROPRIETOR`, `SCHOOL_ADMIN`, or `BURSAR` (the Bursar needs read access for charge
+generation, landing in Step 2). **Response `200`**: `{ items: FeeSchedule[], total,
+page, pageSize }`, each `{ id, termId, classLevelId, residency, items: [{ id, name,
+amountKobo, position }] }`.
+
+### `GET /fees/schedules/:id`
+
+Same roles as the list above. `404` cross-tenant.
+
+### `POST /fees/schedules`
+
+`PROPRIETOR`/`SCHOOL_ADMIN` only. Body: `{ termId, classLevelId, residency, items: [{
+name, amountKobo }] }`. `amountKobo` must be a positive integer no larger than
+`MAX_FEE_ITEM_KOBO` (1,000,000,00 kobo = ₦10,000,000 — a wide margin under the
+`amount_kobo` column's own ~₦21.47M 32-bit ceiling). `name` is trimmed and capped at
+`MAX_FEE_ITEM_NAME_LENGTH` (100 characters). At most `MAX_FEE_SCHEDULE_ITEMS` (50)
+items per schedule. `400` on a duplicate item name within the same schedule (compared
+trimmed, case-insensitive). `residency: "BOARDING"` is `400` while the school's
+`hasBoarding` flag is off. `409` on a duplicate `(school, term, class level,
+residency)`. Writes an `audit_logs` row (`"feeSchedule"`/`"create"`).
+
+### `PATCH /fees/schedules/:id`
+
+`PROPRIETOR`/`SCHOOL_ADMIN` only. Body: `{ items: [{ id?, name, amountKobo }] }` —
+`termId`/`classLevelId`/`residency` are immutable after creation (a different
+combination is a different schedule). Items are matched by `id`: an item with an `id`
+updates that row in place, one with no `id` is inserted, and any existing item whose
+`id` is absent from the new list is deleted — **never** delete-and-recreate the whole
+set, so an item's `id` stays stable across edits. An `id` that doesn't belong to this
+schedule is `404`. `400` on a duplicate `id` within the same request, or a duplicate
+item name (trimmed, case-insensitive) within the resulting set. Same name/count bounds
+as `POST` above. Writes an `audit_logs` row (`"feeSchedule"`/`"update"`).
+
+Step 2's ledger `CHARGE` entries will reference a `fee_schedule_item` row by id; once
+any charge references an item, that item cannot be deleted (enforced starting Step 2 —
+no charges exist yet in Step 1).
+
+`fee_schedule_items` carries its own `school_id` (not just reachable through its parent
+`fee_schedule`) — every direct item write (`PATCH`'s update/insert/delete) filters on it
+explicitly, matching CLAUDE.md §4's rule that every tenant table carries its own
+`school_id`.
 
 ---
 

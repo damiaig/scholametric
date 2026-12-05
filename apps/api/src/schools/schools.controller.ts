@@ -3,6 +3,7 @@ import { Throttle } from "@nestjs/throttler";
 import { UserRole } from "@prisma/client";
 import { Public } from "../common/decorators/public.decorator";
 import { Roles } from "../common/decorators/roles.decorator";
+import { Audit } from "../common/decorators/audit.decorator";
 import { CurrentUser } from "../common/decorators/current-user.decorator";
 import type { AuthenticatedUser } from "../common/types/authenticated-user";
 import { PaginationQueryDto } from "../common/pagination/pagination-query.dto";
@@ -10,6 +11,7 @@ import { SchoolsService, SchoolSearchResult } from "./schools.service";
 import { SearchSchoolsDto } from "./dto/search-schools.dto";
 import { CreateSchoolDto } from "./dto/create-school.dto";
 import { UpdateSchoolDto } from "./dto/update-school.dto";
+import { SetHasBoardingDto } from "./dto/set-has-boarding.dto";
 
 // @Roles() is applied per-method here (not at the class), because /schools/search
 // below must stay public and roles-free — a class-level @Roles() would still
@@ -58,5 +60,22 @@ export class SchoolsController {
   @Patch(":id")
   update(@Param("id", ParseUUIDPipe) id: string, @Body() dto: UpdateSchoolDto, @CurrentUser() user: AuthenticatedUser) {
     return this.schoolsService.update(id, dto, user);
+  }
+
+  // v0.10 step 1 (SPEC_V0.10.md §4) — deliberately NOT SUPER_ADMIN: unlike
+  // the general update() above, this field is only ever the caller's own
+  // school's decision. @Audit is safe here (unlike the rest of this
+  // controller, see docs/DECISIONS.md) because this route has exactly one
+  // calling context — the caller's own schoolId is always the right one to
+  // log under.
+  @Roles(UserRole.PROPRIETOR, UserRole.SCHOOL_ADMIN)
+  @Audit("school", "setHasBoarding")
+  @Patch(":id/has-boarding")
+  setHasBoarding(
+    @Param("id", ParseUUIDPipe) id: string,
+    @Body() dto: SetHasBoardingDto,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.schoolsService.setHasBoarding(id, dto.hasBoarding, user);
   }
 }

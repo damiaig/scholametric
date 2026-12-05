@@ -203,6 +203,7 @@ export class AuthService {
         address: user.school.address,
         phone: user.school.phone,
         email: user.school.email,
+        hasBoarding: user.school.hasBoarding,
       },
     };
   }

@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import { screen, cleanup } from "@testing-library/react";
+import { Route, Routes } from "react-router-dom";
 import type { DashboardStats, MyTeaching } from "@scholametric/shared";
 import { renderWithProviders } from "../../test/render-with-providers";
 import { authStore } from "../../lib/auth-store";
@@ -30,6 +31,7 @@ const CURRENT_USER = {
     address: null,
     phone: null,
     email: null,
+    hasBoarding: false,
   },
 };
 
@@ -280,6 +282,71 @@ describe("DashboardPage", () => {
 
     expect(await screen.findByText("No children linked to your account yet.")).toBeInTheDocument();
     expect(screen.getByText("Welcome, Ngozi")).toBeInTheDocument();
+    expect(screen.queryByText("Students by class level")).not.toBeInTheDocument();
+  });
+
+  // v0.10 step 1 (SPEC_V0.10.md §2) — BURSAR has no dashboard; landing here
+  // by any path (a stale bookmark, the catch-all route, etc.) redirects to
+  // /fees/students instead of rendering AdminDashboard (whose stats/
+  // teachers/classes/portal-accounts requests would all 403 for this role).
+  it("BURSAR: redirects to /fees/students, never rendering the admin dashboard or firing its requests", async () => {
+    const BURSAR_USER = { ...CURRENT_USER, id: "u5", role: "BURSAR", firstName: "Chidi" };
+    mockedApiRequest.mockImplementation(async (path: string) => {
+      if (path.includes("/auth/me")) return BURSAR_USER;
+      throw new Error(`unexpected apiRequest call: ${path}`);
+    });
+
+    renderWithProviders(
+      <Routes>
+        <Route path="/dashboard" element={<DashboardPage />} />
+        <Route path="/fees/students" element={<div>Fees marker</div>} />
+      </Routes>,
+      { route: "/dashboard" },
+    );
+
+    expect(await screen.findByText("Fees marker")).toBeInTheDocument();
+    expect(screen.queryByText("Students by class level")).not.toBeInTheDocument();
+  });
+
+  // v0.10 step 1 review — while /auth/me is loading, `user` is undefined,
+  // so none of the role checks (including the BURSAR one above) match;
+  // without its own isLoading guard this component would fall through to
+  // AdminDashboard regardless of the real role and fire its 4 admin-only
+  // requests. Controls the /auth/me response's timing directly (a
+  // deferred promise, never auto-resolving) to inspect that window before
+  // resolving it to a BURSAR identity.
+  it("fires no admin-dashboard request while /auth/me is still loading, then redirects once a BURSAR identity resolves", async () => {
+    const BURSAR_USER = { ...CURRENT_USER, id: "u6", role: "BURSAR", firstName: "Chidi" };
+    let resolveMe!: (value: typeof BURSAR_USER) => void;
+    const mePromise = new Promise<typeof BURSAR_USER>((resolve) => {
+      resolveMe = resolve;
+    });
+
+    mockedApiRequest.mockImplementation(async (path: string) => {
+      if (path.includes("/auth/me")) return mePromise;
+      throw new Error(`unexpected apiRequest call: ${path} (fired while /auth/me was still loading)`);
+    });
+
+    renderWithProviders(
+      <Routes>
+        <Route path="/dashboard" element={<DashboardPage />} />
+        <Route path="/fees/students" element={<div>Fees marker</div>} />
+      </Routes>,
+      { route: "/dashboard" },
+    );
+
+    expect(await screen.findByText("Loading…")).toBeInTheDocument();
+    // Still loading: nothing admin-dashboard-shaped rendered, and — the
+    // real assertion — no second apiRequest call of any kind happened
+    // yet (the mock above throws on anything but /auth/me, so a call to
+    // /dashboard/stats etc. here would already have thrown synchronously
+    // inside AdminDashboard's render).
+    expect(screen.queryByText("Students by class level")).not.toBeInTheDocument();
+    expect(mockedApiRequest).toHaveBeenCalledTimes(1);
+
+    resolveMe(BURSAR_USER);
+
+    expect(await screen.findByText("Fees marker")).toBeInTheDocument();
     expect(screen.queryByText("Students by class level")).not.toBeInTheDocument();
   });
 });

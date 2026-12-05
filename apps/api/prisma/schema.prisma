@@ -20,11 +20,17 @@ enum SchoolStatus {
   SUSPENDED
 }
 
+// v0.10 (SPEC_V0.10.md §2, Step 1) — BURSAR added. CLAUDE.md §5's
+// "the enum ships complete" note no longer holds as of 2026-12-05 (see the
+// dated amendment there and docs/DECISIONS.md): the future Roles &
+// Permissions version replaces this fixed role with a configuration.
+// Positioned with the other staff roles, before PARENT/STUDENT.
 enum UserRole {
   SUPER_ADMIN
   PROPRIETOR
   SCHOOL_ADMIN
   TEACHER
+  BURSAR
   PARENT
   STUDENT
 }
@@ -81,6 +87,13 @@ enum StudentStatus {
   WITHDRAWN
 }
 
+// v0.10 (SPEC_V0.10.md §4, Step 1) — drives which fee schedule a student's
+// charges are generated from (FeesService.generateCharges, Step 2).
+enum StudentResidency {
+  DAY
+  BOARDING
+}
+
 model School {
   id        String       @id @default(uuid(7)) @db.Uuid
   name      String
@@ -90,6 +103,20 @@ model School {
   phone     String?
   email     String?
   status    SchoolStatus @default(ACTIVE)
+  // v0.10 (SPEC_V0.10.md §4, Step 1) — when off, boarding is structurally
+  // absent from the app: no student can be set to BOARDING, no BOARDING
+  // fee schedule can be created (both enforced in service code, see
+  // StudentsService.setResidency/FeesService.createSchedule), and the
+  // residency column/control are hidden in the UI. Turning it off while a
+  // BOARDING student still exists is refused (409) — see
+  // SchoolsService.update.
+  hasBoarding    Boolean  @default(false) @map("has_boarding")
+  // Opaque StorageService keys (schools/{schoolId}/...), not URLs — same
+  // convention as HomeworkAttachment/LessonAttachment. Nullable: no
+  // upload flow exists yet (that lands with the receipt-printing step);
+  // these columns just reserve the shape.
+  logoStorageKey  String? @map("logo_storage_key")
+  stampStorageKey String? @map("stamp_storage_key")
   createdAt DateTime     @default(now()) @map("created_at")
   updatedAt DateTime     @updatedAt @map("updated_at")
 
@@ -131,6 +158,8 @@ model School {
   lessons                   Lesson[]
   lessonAttachments         LessonAttachment[]
   homeworkSubmissions       HomeworkSubmission[]
+  feeSchedules              FeeSchedule[]
+  feeScheduleItems          FeeScheduleItem[]
 
   @@map("schools")
 }
@@ -300,6 +329,7 @@ model Term {
   termExamResults        TermExamResult[]
   holidays               Holiday[]
   homework               Homework[]
+  feeSchedules           FeeSchedule[]
 
   @@unique([sessionId, name])
   @@index([schoolId])
@@ -317,6 +347,7 @@ model ClassLevel {
   school             School              @relation(fields: [schoolId], references: [id])
   classArms          ClassArm[]
   subjectClassLevels SubjectClassLevel[]
+  feeSchedules       FeeSchedule[]
 
   @@unique([schoolId, name])
   @@index([schoolId])
@@ -369,6 +400,11 @@ model Student {
   dateOfBirth     DateTime      @map("date_of_birth") @db.Date
   admittedOn      DateTime      @default(now()) @map("admitted_on") @db.Date
   status          StudentStatus @default(ACTIVE)
+  // v0.10 (SPEC_V0.10.md §4, Step 1) — only set by the Admin/Proprietor
+  // (StudentsController#setResidency); parents never choose it. Defaults
+  // DAY for every existing row. Setting BOARDING is refused (400) while
+  // the school's hasBoarding flag is off (StudentsService.setResidency).
+  residency       StudentResidency @default(DAY)
   // Frozen as of v0.2 (SPEC_V0.2.md §1): backfilled into guardians/
   // student_guardians by the v0.2 migration, but no longer written by new
   // code. Kept for now — dropping is a future migration once the new
@@ -1384,4 +1420,63 @@ model LessonAttachment {
 
   @@index([schoolId, lessonId])
   @@map("lesson_attachments")
+}
+
+// v0.10 step 1 (SPEC_V0.10.md §4) — a school's named fee line items for one
+// term + class level + residency combination. Never deleted or edited once
+// charges have been generated from it (FeesService.generateCharges, Step
+// 2) — a correction after that point is a new charge or an adjustment on
+// the student ledger, not a change here (SPEC_V0.10.md §5: "a schedule
+// edited after charges exist never changes issued charges").
+model FeeSchedule {
+  id           String           @id @default(uuid(7)) @db.Uuid
+  schoolId     String           @map("school_id") @db.Uuid
+  termId       String           @map("term_id") @db.Uuid
+  classLevelId String           @map("class_level_id") @db.Uuid
+  residency    StudentResidency
+  createdAt    DateTime         @default(now()) @map("created_at")
+  updatedAt    DateTime         @updatedAt @map("updated_at")
+
+  school     School             @relation(fields: [schoolId], references: [id])
+  term       Term               @relation(fields: [termId], references: [id])
+  classLevel ClassLevel         @relation(fields: [classLevelId], references: [id])
+  items      FeeScheduleItem[]
+
+  @@unique([schoolId, termId, classLevelId, residency])
+  @@index([schoolId])
+  @@map("fee_schedules")
+}
+
+// amountKobo is validated positive and capped well under the Int column's
+// own ceiling at the DTO layer (FeesService's MAX_FEE_ITEM_KOBO, see
+// packages/shared/src/fees.ts) — never a DB overflow, never a negative
+// line item. position orders the items for display/print, same role as
+// GradeBoundary.sortOrder. Step 2's ledger CHARGE entries will carry an
+// optional reference to one of these rows (see lock-keys.ts's fees-
+// namespace note) — once any CHARGE references an item, that item can
+// never be deleted, only the whole schedule superseded by a new one for a
+// later term.
+// schoolId is denormalized from the parent schedule (not just reachable
+// through it) — v0.10 step 1 review: every other tenant table in this
+// codebase carries its own school_id per CLAUDE.md §4, and this was the
+// one new table that didn't. Lets every direct item write/delete filter
+// on schoolId itself (defense in depth — never trust that scheduleId
+// alone was pre-validated against the caller's tenant) instead of relying
+// on a join back to fee_schedules.
+model FeeScheduleItem {
+  id          String      @id @default(uuid(7)) @db.Uuid
+  schoolId    String      @map("school_id") @db.Uuid
+  scheduleId  String      @map("schedule_id") @db.Uuid
+  name        String
+  amountKobo  Int         @map("amount_kobo")
+  position    Int
+  createdAt   DateTime    @default(now()) @map("created_at")
+  updatedAt   DateTime    @updatedAt @map("updated_at")
+
+  school   School      @relation(fields: [schoolId], references: [id])
+  schedule FeeSchedule @relation(fields: [scheduleId], references: [id])
+
+  @@index([schoolId])
+  @@index([scheduleId])
+  @@map("fee_schedule_items")
 }

@@ -9181,3 +9181,122 @@ is gone too (12/12 in the file, 623/623 web-wide).
 
 `pnpm --filter web typecheck && lint && test`: green. Committed separately, not pushed pending
 diff review.
+
+## 2026-12-05 — v0.10 step 1: `UserRole.BURSAR` added, CLAUDE.md §5 amended
+
+CLAUDE.md §5 previously said the role enum "ships complete." `UserRole.BURSAR` is added in
+v0.10 (fees) — the enum is no longer complete; the future general Roles & Permissions version
+replaces this role with a configuration. Mechanically low-risk: every role check in this
+codebase is an explicit allow-list (`@Roles(...)`, `role === X`), never an exhaustive switch,
+so nothing needed a case added. `JobTitle.BURSAR` (pre-existing, v0.2) is an unrelated
+job-title descriptor — a user's `role` and `jobTitle` stay fully independent.
+
+## 2026-12-05 — v0.10 step 1: hasBoarding/residency as plain columns, not a settings table
+
+`School.hasBoarding`/`logoStorageKey`/`stampStorageKey` are plain nullable/defaulted columns
+on `School`, not a new settings table — there was no existing settings concept to extend, and
+three columns didn't justify inventing one. `hasBoarding` has its own endpoint
+(`PATCH /schools/:id/has-boarding`), separate from the general `PATCH /schools/:id`: it's
+SCHOOL_ADMIN/PROPRIETOR only, never SUPER_ADMIN (unlike every field on the general PATCH), and
+it's the one schools-related route that writes an `audit_logs` row — safe only because this
+route has exactly one calling context (own-school), unlike the general PATCH which the
+interceptor can't attribute correctly across SUPER_ADMIN vs. school-level callers.
+
+Turning `hasBoarding` off is refused (409) while any student is still `residency: BOARDING`;
+setting a student to `BOARDING` is refused (400) while `hasBoarding` is off. Both checks are
+redundant with the frontend hiding the residency UI entirely when `hasBoarding` is off — kept
+anyway as defense-in-depth against a direct API call.
+
+## 2026-12-05 — v0.10 step 1: fee schedule items keep stable ids on PATCH
+
+`PATCH /fees/schedules/:id` matches items by id (update in place / insert if no id / delete if
+missing from the new list) — never delete-and-recreate the whole set. Reason: Step 2's ledger
+`CHARGE` entries will reference a `fee_schedule_item` row by id, and once a charge references
+an item it can never be deleted. Delete-and-recreate would silently break that reference on
+every edit, even one that only renames an unrelated item.
+
+## 2026-12-05 — v0.10 step 1: MAX_FEE_ITEM_KOBO = 1,000,000,00 (₦10,000,000)
+
+Chosen as a wide margin under the `amount_kobo` `Int` column's actual ceiling (Postgres
+`int4`, ~₦21.47M) so a single line item can never get near a DB-level overflow, while
+comfortably covering any real tuition/boarding/levy figure. A school-wide aggregate (many
+students × many terms) can and does exceed this and even exceed 2^31 kobo — that's fine by
+design: sums run through Postgres `SUM()`/Prisma's `_sum` aggregate (auto-promoted to a wider
+type), never by reducing fetched rows in JS. Payments get their own, separate limit in Step 3.
+
+## 2026-12-05 — v0.10 step 1: BURSAR negative sweep is a hard stop, not a loosen-to-pass test
+
+Per explicit instruction: if `bursar-negative-sweep.e2e-spec.ts` ever finds an existing
+non-fees route returning `200` for a BURSAR token, that is reported as a finding, not quietly
+fixed by adding a role check or loosening the test's expectation. Every hand-picked route
+checked structurally excludes `BURSAR` already (a brand-new enum value no prior `@Roles()`
+list could have named). **Correction, same day:** the review's route-DISCOVERY sweep (walking
+the live Express router, not a hand-picked list) found one real exception — see the next
+entry.
+
+## 2026-12-05 — v0.10 step 1 review: `GET /me/teaching` returns 200 for BURSAR (reported, not fixed)
+
+The route-discovery sweep (every registered GET route, not a hand-picked list) found exactly
+one unexpected `200`: `GET /me/teaching`. This is pre-existing, documented, intentional
+behavior that predates v0.10 — `MeController` has no `@Roles()` on this one route by design
+("every authenticated role may ask 'what's my own teaching load'; the answer is just empty for
+someone with none," per that handler's own comment). It is not a fees-related change and not a
+data leak (empty arrays, own-userId-scoped query), but it is outside the three-item allow-list
+(`/fees/*`, `auth/me`, account/password change) the reviewer gave. Added to the sweep's
+allow-list with this citation, per instruction: reported, not silently fixed or left
+unexplained. Whether `/me/teaching` should gain an explicit `@Roles()` restriction is a
+separate decision for whoever owns that module, not made here.
+
+## 2026-12-05 — v0.10 step 1 review: `fee_schedule_items` gets its own `school_id`
+
+Added via a separate, purely additive migration (`..._step1c_fee_schedule_items_school_id`),
+not by amending the already-applied `step1b` migration and resetting the dev database:
+`prisma migrate reset` is blocked for an AI agent in this environment by both Prisma's own
+built-in safeguard and this session's permission classifier, both requiring a fresh,
+real-time human confirmation that re-using instruction text from earlier in the conversation
+doesn't satisfy. The additive path — add the column nullable, backfill from the parent
+`fee_schedules.school_id`, then set `NOT NULL`, then add the FK/index — reaches the identical
+end state (confirmed via `prisma migrate diff --from-migrations`: "No difference detected")
+without needing a destructive command at all, and is arguably more in the spirit of CLAUDE.md
+§5's "additive by default" migration rule than a clean single-file rewrite would have been.
+Every direct `fee_schedule_items` write (in `FeesService` and the seed script) now filters on
+`school_id` explicitly, not just `schedule_id` — defense in depth per CLAUDE.md §4, never
+trusting that an id reaching a write path was already tenant-validated by an earlier read.
+
+## 2026-12-05 — v0.10 step 1 review: lock the school row for setHasBoarding/setResidency
+
+Both `SchoolsService.setHasBoarding` and `StudentsService.setResidency` do a check (count
+BOARDING students / read `hasBoarding`) then a write. Without a lock, two concurrent requests —
+one turning boarding off, one setting a student to BOARDING — can each read a stale "safe"
+state before the other's write lands, leaving a BOARDING student at a school with
+`hasBoarding: false`. Both methods now lock the SAME row (the school) with
+`SELECT ... FOR UPDATE` inside `runLockedTransaction` before their own check, so they serialize
+against each other regardless of which request wins the race. Verified with a 10-iteration
+concurrent `Promise.all` in `fee-schedules.e2e-spec.ts` that asserts the invariant directly
+against the database, not just the two response statuses.
+
+## 2026-12-05 — v0.10 step 1 review: fee schedule item DTO bounds
+
+`MAX_FEE_SCHEDULE_ITEMS` (50) and `MAX_FEE_ITEM_NAME_LENGTH` (100) added to
+`packages/shared/src/fees.ts`, mirroring `MAX_FEE_ITEM_KOBO`'s existing convention. Item names
+are trimmed (via `class-transformer`'s `@Transform`, applied before validation) so whitespace
+can't be used to dodge the length cap or the duplicate-name check. Duplicate ids within one
+`PATCH` and duplicate names (trimmed, case-insensitive) within one schedule are rejected in
+`FeesService` itself, not via a DTO decorator — same precedent as
+`GradeBoundariesService`'s own tiling/uniqueness checks: no single-field decorator can express
+"unique within this array."
+
+## 2026-12-06 — v0.10 step 1 review round 2: `DashboardPage` gets its own `isLoading` guard
+
+While `/auth/me` is loading, `user` is `undefined`, so none of `DashboardPage`'s role checks
+(TEACHER/STUDENT/PARENT/BURSAR) match and execution fell through to `AdminDashboard` —
+firing its 4 admin-only requests regardless of the real role. In the real app this window is
+masked by `ProtectedLayout`'s own identical `isLoading` gate on the same `["auth","me"]`
+query/cache, so `DashboardPage`'s own hook already has the cached data by the time it mounts
+through the real route tree — but this component is also mounted directly in its own test
+suite, and a component shouldn't depend on a parent to be correct. Added an explicit
+`isLoading` early return, same shape as `RequireSchoolAdmin.tsx`/`RequireBursarAccess.tsx`;
+this was a pre-existing gap for every role, not something v0.10 introduced, just one v0.10's
+own BURSAR test happened to go looking for first. New test controls the `/auth/me` response's
+timing directly (a deferred promise) to assert zero other requests fire during that window,
+then resolves it and asserts the BURSAR redirect.

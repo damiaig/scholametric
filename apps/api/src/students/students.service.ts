@@ -11,6 +11,7 @@ import { resolveTeacherArmIds } from "../grades/teacher-access.util";
 import { CreateStudentDto } from "./dto/create-student.dto";
 import { UpdateStudentDto } from "./dto/update-student.dto";
 import { WithdrawStudentDto } from "./dto/withdraw-student.dto";
+import { UpdateStudentResidencyDto } from "./dto/update-student-residency.dto";
 import { TransferClassDto } from "./dto/transfer-class.dto";
 import { ListStudentsQueryDto } from "./dto/list-students-query.dto";
 import { resolveOrCreateGuardian } from "./resolve-guardian.util";
@@ -192,6 +193,35 @@ export class StudentsService {
     const schoolId = this.tenantContext.schoolId;
     await this.findOneOrThrow(schoolId, id);
     return this.prisma.student.update({ where: { id }, data: dto });
+  }
+
+  // v0.10 step 1 (SPEC_V0.10.md §4) — a dedicated action, same shape as
+  // withdraw()/transferClass() above, not folded into update(). BOARDING
+  // is refused (400) while the school's hasBoarding flag is off — the
+  // residency column/control are hidden in the UI in that state too, so
+  // this is a defense-in-depth check, not the only one.
+  //
+  // v0.10 step 1 review — locks the SAME row (this school) with
+  // SELECT ... FOR UPDATE that SchoolsService.setHasBoarding locks, so the
+  // two check-then-write paths serialize against each other instead of
+  // each reading a stale "safe" state while the other's write is in
+  // flight. See that method's own comment for the full race description.
+  async setResidency(id: string, dto: UpdateStudentResidencyDto): Promise<Student> {
+    const schoolId = this.tenantContext.schoolId;
+    await this.findOneOrThrow(schoolId, id);
+
+    return runLockedTransaction(this.prisma, async (tx) => {
+      await tx.$queryRaw`SELECT id FROM schools WHERE id = ${schoolId}::uuid FOR UPDATE`;
+
+      if (dto.residency === "BOARDING") {
+        const school = await tx.school.findUniqueOrThrow({ where: { id: schoolId } });
+        if (!school.hasBoarding) {
+          throw new BadRequestException("This school has not turned on boarding. Turn it on in Settings first.");
+        }
+      }
+
+      return tx.student.update({ where: { id }, data: { residency: dto.residency } });
+    });
   }
 
   // _dto.reason isn't a student column — it lands in the audit log's

@@ -1,9 +1,10 @@
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
-import { Link } from "react-router-dom";
+import { Link, Navigate } from "react-router-dom";
 import { CircleAlert, Users, GraduationCap, School, ClipboardCheck, FileCheck, KeyRound } from "lucide-react";
 import { PageHeader } from "../../components/PageHeader";
 import { Card, CardContent } from "../../components/ui/card";
 import { Button } from "../../components/ui/button";
+import { Spinner } from "../../components/ui/spinner";
 import { StatCard } from "../../components/ui/stat-card";
 import { EmptySessionBanner } from "../../components/EmptySessionBanner";
 import { useCurrentUser } from "../shell/use-current-user";
@@ -17,7 +18,28 @@ import { StudentDashboard } from "./StudentDashboard";
 import { ParentDashboard } from "./ParentDashboard";
 
 export function DashboardPage() {
-  const { data: user } = useCurrentUser();
+  const { data: user, isLoading } = useCurrentUser();
+
+  // v0.10 step 1 review — while /auth/me is still loading, `user` is
+  // undefined, so NONE of the role checks below (TEACHER/STUDENT/PARENT/
+  // BURSAR) match and execution would otherwise fall through to
+  // AdminDashboard regardless of the real role, firing its 4 admin-only
+  // requests (stats/teachers/classes/portal-accounts) for anyone,
+  // including a BURSAR, who'd then get 403s back. In the real app this
+  // window is masked by ProtectedLayout's own identical isLoading gate
+  // (same ["auth","me"] query, same cache, so by the time ProtectedLayout
+  // stops showing its spinner this component's own useCurrentUser() call
+  // already has the cached data) — but this component is also mounted
+  // directly in its own tests, and shouldn't rely on a parent to be
+  // correct. Same loading-aware shape as RequireSchoolAdmin.tsx/
+  // RequireBursarAccess.tsx.
+  if (isLoading) {
+    return (
+      <div className="flex items-center gap-2 text-sm text-muted">
+        <Spinner /> Loading…
+      </div>
+    );
+  }
 
   // SPEC_V0.7.1.md §6 step 3 (items 2.2/2.3) — TEACHER sees a metric-card
   // dashboard (classes/subjects + My classes + Recently posted) in place
@@ -35,6 +57,17 @@ export function DashboardPage() {
   }
   if (user?.role === "PARENT") {
     return <ParentDashboard />;
+  }
+
+  // v0.10 step 1 (SPEC_V0.10.md §2) — BURSAR has no dashboard of its own;
+  // it lands on /fees/students instead (LoginPage.tsx does the same for
+  // the initial post-login navigation). This redirect is the safety net
+  // for every OTHER way a Bursar could land here — "/", the catch-all "*",
+  // a stale bookmark, or ChangePasswordRoute's post-flag-clear redirect —
+  // and it fires before AdminDashboard's hooks below would run any
+  // request a Bursar gets 403'd on.
+  if (user?.role === "BURSAR") {
+    return <Navigate to="/fees/students" replace />;
   }
 
   return <AdminDashboard />;

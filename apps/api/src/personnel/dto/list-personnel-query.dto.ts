@@ -4,7 +4,7 @@ import { PaginationQueryDto } from "../../common/pagination/pagination-query.dto
 
 export class ListPersonnelQueryDto extends PaginationQueryDto {
   @IsOptional()
-  @IsIn([UserRole.PROPRIETOR, UserRole.SCHOOL_ADMIN, UserRole.TEACHER])
+  @IsIn([UserRole.PROPRIETOR, UserRole.SCHOOL_ADMIN, UserRole.TEACHER, UserRole.BURSAR])
   role?: UserRole;
 
   @IsOptional()

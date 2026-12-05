@@ -13,8 +13,10 @@ export type LoginInput = z.infer<typeof loginSchema>;
 
 // PROPRIETOR added in v0.2 (backend Prisma enum, step 1) — was missing here
 // until v0.2 step 5 added the first frontend code that needs to compare
-// against it (see docs/DECISIONS.md).
-export type UserRole = "SUPER_ADMIN" | "PROPRIETOR" | "SCHOOL_ADMIN" | "TEACHER" | "PARENT" | "STUDENT";
+// against it (see docs/DECISIONS.md). BURSAR added in v0.10 step 1
+// (CLAUDE.md §5's 2026-12-05 amendment, docs/DECISIONS.md) — this enum is
+// no longer "complete."
+export type UserRole = "SUPER_ADMIN" | "PROPRIETOR" | "SCHOOL_ADMIN" | "TEACHER" | "BURSAR" | "PARENT" | "STUDENT";
 export type SchoolType = "NURSERY_PRIMARY" | "SECONDARY" | "COMBINED";
 export type SchoolStatus = "ACTIVE" | "SUSPENDED";
 
@@ -56,6 +58,13 @@ export interface CurrentUserSchool {
   address: string | null;
   phone: string | null;
   email: string | null;
+  // v0.10 step 1 (SPEC_V0.10.md §4) — when false (or absent, e.g. an
+  // older test fixture that predates this field), boarding is hidden
+  // everywhere in the app (no residency column/control, no BOARDING
+  // schedule). Optional rather than required so this one new field
+  // doesn't force every existing test's school fixture to be touched —
+  // every real API response always includes it.
+  hasBoarding?: boolean;
 }
 
 export interface CurrentUser {

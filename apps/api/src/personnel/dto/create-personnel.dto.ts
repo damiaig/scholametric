@@ -3,7 +3,11 @@ import { JobTitle, UserRole } from "@prisma/client";
 
 // SUPER_ADMIN is provisioned only via school creation; PARENT/STUDENT
 // accounts don't exist yet (v0.2 scope, same boundary as v0.1's /users).
-const PERSONNEL_CREATABLE_ROLES = [UserRole.PROPRIETOR, UserRole.SCHOOL_ADMIN, UserRole.TEACHER] as const;
+// BURSAR added v0.10 step 1 (SPEC_V0.10.md §2) — created through this same
+// flow, role and jobTitle set independently (role BURSAR, jobTitle
+// JobTitle.BURSAR is the expected pairing but neither is derived from the
+// other — see docs/DECISIONS.md).
+const PERSONNEL_CREATABLE_ROLES = [UserRole.PROPRIETOR, UserRole.SCHOOL_ADMIN, UserRole.TEACHER, UserRole.BURSAR] as const;
 
 // Unlike v0.1's /users (which generated a temporary password), SPEC_V0.2.md
 // §2's POST /personnel body includes `password` explicitly — the caller

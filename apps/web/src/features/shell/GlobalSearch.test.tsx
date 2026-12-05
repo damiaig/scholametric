@@ -26,6 +26,7 @@ const MATCH: Student = {
   dateOfBirth: "2012-05-01T00:00:00.000Z",
   admittedOn: "2026-09-01T00:00:00.000Z",
   status: "ACTIVE",
+  residency: "DAY",
   guardianName: "Guardian",
   guardianPhone: "+2348012345678",
   guardianEmail: null,

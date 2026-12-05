@@ -25,3 +25,8 @@ export function isProprietor(role: UserRole | undefined): boolean {
 export function isTeacher(role: UserRole | undefined): boolean {
   return role === "TEACHER";
 }
+
+/** v0.10 step 1 (SPEC_V0.10.md §2) — RequireBursarAccess's route guard. */
+export function isBursar(role: UserRole | undefined): boolean {
+  return role === "BURSAR";
+}

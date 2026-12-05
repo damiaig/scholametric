@@ -20,3 +20,4 @@ export * from "./calendar";
 export * from "./homework";
 export * from "./lessons";
 export * from "./school-time";
+export * from "./fees";

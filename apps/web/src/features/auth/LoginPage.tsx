@@ -36,10 +36,16 @@ export function LoginPage() {
 
   const onSubmit = handleSubmit((values) => {
     login.mutate(values, {
-      // Navigate off the login response's own mustChangePassword directly
-      // (freshest data, no extra /auth/me round trip) rather than waiting
-      // on LoginRoute's redirect to re-derive the same thing.
-      onSuccess: (data) => navigate(data.user.mustChangePassword ? "/change-password" : "/dashboard"),
+      // Navigate off the login response's own mustChangePassword/role
+      // directly (freshest data, no extra /auth/me round trip) rather than
+      // waiting on LoginRoute's redirect to re-derive the same thing.
+      // BURSAR lands on /fees/students, not the dashboard (v0.10 step 1,
+      // SPEC_V0.10.md §2) — DashboardPage.tsx redirects there too, as a
+      // safety net for every other way a Bursar could land on /dashboard.
+      onSuccess: (data) =>
+        navigate(
+          data.user.mustChangePassword ? "/change-password" : data.user.role === "BURSAR" ? "/fees/students" : "/dashboard",
+        ),
     });
   });
 

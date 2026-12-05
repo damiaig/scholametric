@@ -12,9 +12,10 @@ import {
   CalendarClock,
   ClipboardList,
   NotebookText,
+  Wallet,
 } from "lucide-react";
 import { cn } from "../../lib/utils";
-import { isSchoolAdmin } from "../../lib/roles";
+import { isBursar, isSchoolAdmin } from "../../lib/roles";
 import { useCurrentUser } from "./use-current-user";
 import { UserMenu } from "./UserMenu";
 
@@ -104,6 +105,11 @@ const SETTINGS_ITEM = {
   label: "Settings",
   icon: Settings,
 };
+// v0.10 step 1 (SPEC_V0.10.md §2/§5) — BURSAR and SCHOOL_ADMIN/PROPRIETOR
+// only (Teachers never see fee data, confirmed in the spec); absent for
+// everyone else, same "hidden not disabled" convention as every other
+// role-gated item in this file.
+const FEES_ITEM = { to: "/fees/students", label: "Fees", icon: Wallet };
 
 interface SidebarProps {
   onNavigate?: () => void;
@@ -147,9 +153,16 @@ export function Sidebar({ onNavigate }: SidebarProps) {
             ...BASE_NAV_ITEMS.filter((item) => item.to === "/dashboard"),
             GRADES_ITEM,
             ADMIN_TIMETABLE_ITEM,
+            FEES_ITEM,
             ...BASE_NAV_ITEMS.filter((item) => item.to !== "/dashboard"),
           ]
-        : BASE_NAV_ITEMS;
+        : isBursar(user?.role)
+          // v0.10 step 1 — no Dashboard (Bursar has none, lands on
+          // /fees/students directly), no Students/Teachers/Classes (those
+          // routes 403 for this role; the comment above on isPortalAccount
+          // explains why a dead-end entry is worse than no entry).
+          ? [FEES_ITEM, ...BASE_NAV_ITEMS.filter((item) => item.to === "/help")]
+          : BASE_NAV_ITEMS;
   const navItems = isSchoolAdmin(user?.role)
     ? [...baseItems, PERSONNEL_ITEM, SETTINGS_ITEM]
     : baseItems;

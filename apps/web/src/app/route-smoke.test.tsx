@@ -41,6 +41,9 @@ const CURRENT_USER = {
     address: null,
     phone: null,
     email: null,
+    // v0.10 step 1 — true so this fixture also exercises
+    // StudentResidencyField on /students/route-smoke-id for free.
+    hasBoarding: true,
   },
 };
 
@@ -158,6 +161,9 @@ function mockApi() {
       if (path === "/api/v1/personnel")
         return { ...PAGINATED_EMPTY, items: [PERSONNEL_ROW] };
       if (path === "/api/v1/portal-accounts") return PAGINATED_EMPTY;
+      // v0.10 step 1 — the Bursar's lookup route, but this fixture's
+      // SCHOOL_ADMIN also reaches it (RequireBursarAccess allows both).
+      if (path === "/api/v1/fees/students") return PAGINATED_EMPTY;
 
       if (path === "/api/v1/classes") return CLASS_LEVEL_OVERVIEW;
       if (path === "/api/v1/class-arms/route-smoke-id") return CLASS_ARM_DETAIL;
@@ -225,6 +231,7 @@ const ROUTES = [
   "/timetable/mine",
   "/homework",
   "/homework/arms/route-smoke-id",
+  "/fees/students",
   "/personnel",
   "/settings/school",
   "/settings/academic",

@@ -173,7 +173,10 @@ export class PersonnelService {
     }
 
     if (
-      dto.role === UserRole.TEACHER &&
+      // v0.10 step 1 (SPEC_V0.10.md §2): widened to BURSAR too — demoting
+      // the last admin to the new role would leave the school exactly as
+      // admin-less as demoting to TEACHER already guards against.
+      (dto.role === UserRole.TEACHER || dto.role === UserRole.BURSAR) &&
       (existing.user.role === UserRole.PROPRIETOR || existing.user.role === UserRole.SCHOOL_ADMIN)
     ) {
       const remainingAdmins = await this.prisma.user.count({
@@ -184,7 +187,9 @@ export class PersonnelService {
         }),
       });
       if (remainingAdmins === 0) {
-        throw new BadRequestException("Cannot change the last proprietor or school admin at this school to teacher.");
+        throw new BadRequestException(
+          `Cannot change the last proprietor or school admin at this school to ${dto.role === UserRole.BURSAR ? "bursar" : "teacher"}.`,
+        );
       }
     }
 

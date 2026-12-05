@@ -3,6 +3,8 @@ import { relationshipFieldSchema, validateGuardianEntry, type StudentGuardianSum
 
 export type Gender = "MALE" | "FEMALE";
 export type StudentStatus = "ACTIVE" | "SUSPENDED" | "GRADUATED" | "TRANSFERRED" | "WITHDRAWN";
+// v0.10 step 1 (SPEC_V0.10.md §4).
+export type StudentResidency = "DAY" | "BOARDING";
 
 export interface ClassLevel {
   id: string;
@@ -49,6 +51,9 @@ export interface Student {
   dateOfBirth: string;
   admittedOn: string;
   status: StudentStatus;
+  // v0.10 step 1 (SPEC_V0.10.md §4) — only the Admin/Proprietor sets this
+  // (PATCH /students/:id/residency); parents never choose it.
+  residency: StudentResidency;
   guardianName: string;
   guardianPhone: string;
   guardianEmail: string | null;

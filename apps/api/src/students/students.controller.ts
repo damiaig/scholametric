@@ -29,6 +29,7 @@ import { StudentsService } from "./students.service";
 import { StudentGuardiansService } from "./student-guardians.service";
 import { CreateStudentDto } from "./dto/create-student.dto";
 import { UpdateStudentDto } from "./dto/update-student.dto";
+import { UpdateStudentResidencyDto } from "./dto/update-student-residency.dto";
 import { WithdrawStudentDto } from "./dto/withdraw-student.dto";
 import { TransferClassDto } from "./dto/transfer-class.dto";
 import { ListStudentsQueryDto } from "./dto/list-students-query.dto";
@@ -141,6 +142,16 @@ export class StudentsController {
   @Patch(":id")
   update(@Param("id", ParseUUIDPipe) id: string, @Body() dto: UpdateStudentDto) {
     return this.studentsService.update(id, dto);
+  }
+
+  // v0.10 step 1 (SPEC_V0.10.md §4) — a dedicated single-purpose route,
+  // same shape as withdraw()/transfer-class() below, not folded into the
+  // general update() above.
+  @Roles(UserRole.PROPRIETOR, UserRole.SCHOOL_ADMIN)
+  @Audit("student", "setResidency")
+  @Patch(":id/residency")
+  setResidency(@Param("id", ParseUUIDPipe) id: string, @Body() dto: UpdateStudentResidencyDto) {
+    return this.studentsService.setResidency(id, dto);
   }
 
   @Roles(UserRole.PROPRIETOR, UserRole.SCHOOL_ADMIN)

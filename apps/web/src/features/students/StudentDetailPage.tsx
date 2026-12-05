@@ -10,11 +10,13 @@ import { Spinner } from "../../components/ui/spinner";
 import { getErrorMessage } from "../../lib/api-client";
 import { formatDate } from "../../lib/format-date";
 import { humanizeAuditAction } from "../../lib/audit-labels";
+import { useCurrentUser } from "../shell/use-current-user";
 import { useStudent } from "./use-student";
 import { useStudentAuditLog } from "./use-student-audit-log";
 import { studentStatusTone, studentStatusLabel } from "./student-status";
 import { useCanManageStudents } from "./use-can-manage-students";
 import { EditStudentDialog } from "./EditStudentDialog";
+import { StudentResidencyField } from "./StudentResidencyField";
 import { TransferClassDialog } from "./TransferClassDialog";
 import { WithdrawStudentDialog } from "./WithdrawStudentDialog";
 import { GuardiansSection } from "./guardians/GuardiansSection";
@@ -37,6 +39,7 @@ export function StudentDetailPage() {
   // GET /audit-logs's own RBAC (no TEACHER access at all), not just a UI
   // restriction. See docs/DECISIONS.md.
   const canManage = useCanManageStudents();
+  const currentUser = useCurrentUser();
   const studentQuery = useStudent(id);
   const [tab, setTab] = useState<TabKey>("overview");
   const [editOpen, setEditOpen] = useState(false);
@@ -138,6 +141,9 @@ export function StudentDetailPage() {
             <InfoRow label="Middle name" value={student.middleName} />
             <InfoRow label="Gender" value={student.gender === "MALE" ? "Male" : "Female"} />
             <InfoRow label="Date of birth" value={formatDate(student.dateOfBirth)} />
+            {currentUser.data?.school.hasBoarding && (
+              <StudentResidencyField student={student} canManage={canManage} />
+            )}
           </dl>
 
           <GuardiansSection studentId={student.id} canManage={canManage} />

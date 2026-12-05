@@ -3,7 +3,7 @@ import { screen, cleanup, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { renderWithProviders } from "../../test/render-with-providers";
 import { authStore } from "../../lib/auth-store";
-import { apiRequest } from "../../lib/api-client";
+import { apiRequest, ApiError } from "../../lib/api-client";
 import { SchoolProfilePage } from "./SchoolProfilePage";
 
 vi.mock("../../lib/api-client", async (importOriginal) => {
@@ -96,6 +96,60 @@ describe("SchoolProfilePage", () => {
     await user.click(screen.getByRole("button", { name: "Save changes" }));
 
     expect(await screen.findByRole("alert")).toBeInTheDocument();
+  });
+
+  // v0.10 step 1 (SPEC_V0.10.md §4) — a standalone toggle, its own endpoint
+  // and mutation, saves immediately on change (not part of the form
+  // above's submit flow).
+  it("SCHOOL_ADMIN toggling 'has boarding' PATCHes the dedicated has-boarding endpoint, not the general school PATCH", async () => {
+    const user = userEvent.setup();
+    mockedApiRequest.mockImplementation(async (path: string, opts?: { method?: string; body?: unknown }) => {
+      if (path.includes("/auth/me")) return currentUser("SCHOOL_ADMIN", { hasBoarding: false });
+      if (path === "/api/v1/schools/s1/has-boarding" && opts?.method === "PATCH") {
+        return { ...currentUser("SCHOOL_ADMIN").school, hasBoarding: (opts.body as { hasBoarding: boolean }).hasBoarding };
+      }
+      throw new Error(`unexpected apiRequest call: ${path} ${opts?.method ?? "GET"}`);
+    });
+
+    renderWithProviders(<SchoolProfilePage />);
+
+    const checkbox = await screen.findByLabelText("This school has boarding students");
+    expect(checkbox).not.toBeChecked();
+    await user.click(checkbox);
+
+    await waitFor(() => {
+      expect(mockedApiRequest).toHaveBeenCalledWith(
+        "/api/v1/schools/s1/has-boarding",
+        expect.objectContaining({ method: "PATCH", body: { hasBoarding: true } }),
+      );
+    });
+  });
+
+  it("shows the API's 409 message when turning off boarding is refused because a student is still boarding", async () => {
+    const user = userEvent.setup();
+    mockedApiRequest.mockImplementation(async (path: string, opts?: { method?: string }) => {
+      if (path.includes("/auth/me")) return currentUser("SCHOOL_ADMIN", { hasBoarding: true });
+      if (path === "/api/v1/schools/s1/has-boarding" && opts?.method === "PATCH") {
+        throw new ApiError(409, {
+          statusCode: 409,
+          error: "Conflict",
+          path: "/api/v1/schools/s1/has-boarding",
+          timestamp: new Date().toISOString(),
+          message: "Cannot turn off boarding while 3 students are still marked boarding. Change their residency to day first.",
+        });
+      }
+      throw new Error(`unexpected apiRequest call: ${path} ${opts?.method ?? "GET"}`);
+    });
+
+    renderWithProviders(<SchoolProfilePage />);
+
+    const checkbox = await screen.findByLabelText("This school has boarding students");
+    expect(checkbox).toBeChecked();
+    await user.click(checkbox);
+
+    expect(
+      await screen.findByText("Cannot turn off boarding while 3 students are still marked boarding. Change their residency to day first."),
+    ).toBeInTheDocument();
   });
 
   it("TEACHER sees the profile read-only with no save controls", async () => {

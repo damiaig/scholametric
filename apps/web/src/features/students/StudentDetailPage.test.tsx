@@ -39,6 +39,7 @@ const STUDENT: StudentDetail = {
   dateOfBirth: "2012-05-01T00:00:00.000Z",
   admittedOn: "2026-09-01T00:00:00.000Z",
   status: "ACTIVE",
+  residency: "DAY",
   guardianName: "Guardian",
   guardianPhone: "+2348012345678",
   guardianEmail: null,
@@ -75,23 +76,36 @@ interface MockOptions {
   role?: string;
   guardians?: StudentGuardianSummary[];
   auditLogs?: AuditLogEntry[];
+  // v0.10 step 1 (SPEC_V0.10.md §4) — controls whether StudentResidencyField
+  // renders at all, and what the student's current value is.
+  hasBoarding?: boolean;
+  residency?: "DAY" | "BOARDING";
   handlers?: Record<string, (opts?: { method?: string; body?: unknown; query?: Record<string, unknown> }) => unknown>;
 }
 
 function mockApi(options: MockOptions = {}) {
   const role = options.role ?? "SCHOOL_ADMIN";
   let guardians = options.guardians ?? [guardian()];
+  let student = { ...STUDENT, residency: options.residency ?? STUDENT.residency };
+  const user = {
+    ...(role === "TEACHER" ? TEACHER_USER : SCHOOL_ADMIN_USER),
+    school: { ...SCHOOL_ADMIN_USER.school, hasBoarding: options.hasBoarding ?? false },
+  };
 
   mockedApiRequest.mockImplementation(
     async (path: string, opts?: { method?: string; body?: unknown; query?: Record<string, unknown> }) => {
-      if (path.includes("/auth/me")) return role === "TEACHER" ? TEACHER_USER : SCHOOL_ADMIN_USER;
+      if (path.includes("/auth/me")) return user;
+      if (path === "/api/v1/students/st-1/residency" && opts?.method === "PATCH") {
+        student = { ...student, residency: (opts.body as { residency: "DAY" | "BOARDING" }).residency };
+        return student;
+      }
       if (path.includes("/class-levels")) {
         return { items: [{ id: "lvl-1", schoolId: "s1", name: "JSS 2", rank: 2 }], total: 1, page: 1, pageSize: 100 };
       }
       if (path.includes("/class-arms")) {
         return { items: [{ id: "arm-1", schoolId: "s1", classLevelId: "lvl-1", name: "A" }], total: 1, page: 1, pageSize: 100 };
       }
-      if (path === "/api/v1/students/st-1") return STUDENT;
+      if (path === "/api/v1/students/st-1") return student;
       if (path === "/api/v1/students/st-1/guardians" && (!opts?.method || opts.method === "GET")) {
         return guardians;
       }
@@ -212,6 +226,75 @@ describe("StudentDetailPage — RBAC", () => {
     await user.clear(typedConfirmInput);
     await user.type(typedConfirmInput, STUDENT.lastName);
     expect(confirm()).not.toBeDisabled();
+  });
+});
+
+// v0.10 step 1 (SPEC_V0.10.md §4) — hidden entirely while the school's
+// hasBoarding flag is off; read-only for TEACHER, editable for SCHOOL_ADMIN/
+// PROPRIETOR via its own dedicated endpoint (not the general update()).
+describe("StudentDetailPage — residency field", () => {
+  it("is absent entirely when the school has no boarding students", async () => {
+    mockApi({ hasBoarding: false });
+    renderDetailPage();
+
+    await screen.findByText("Oluwaseun Adeyemi");
+    expect(screen.queryByText("Residency")).not.toBeInTheDocument();
+  });
+
+  it("TEACHER sees a read-only Residency value, no select control", async () => {
+    mockApi({ role: "TEACHER", hasBoarding: true, residency: "BOARDING" });
+    renderDetailPage();
+
+    await screen.findByText("Oluwaseun Adeyemi");
+    expect(screen.getByText("Residency")).toBeInTheDocument();
+    expect(screen.getByText("Boarding")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Residency")).not.toBeInTheDocument();
+  });
+
+  it("SCHOOL_ADMIN can change it via PATCH /students/:id/residency", async () => {
+    mockApi({ hasBoarding: true, residency: "DAY" });
+    const user = userEvent.setup();
+    renderDetailPage();
+
+    await screen.findByText("Oluwaseun Adeyemi");
+    const select = await screen.findByLabelText("Residency");
+    expect(select).toHaveValue("DAY");
+
+    await user.selectOptions(select, "BOARDING");
+
+    await waitFor(() => {
+      expect(mockedApiRequest).toHaveBeenCalledWith(
+        "/api/v1/students/st-1/residency",
+        expect.objectContaining({ method: "PATCH", body: { residency: "BOARDING" } }),
+      );
+    });
+  });
+
+  it("shows the API's 400 message when BOARDING is refused because the school hasn't turned it on", async () => {
+    mockApi({ hasBoarding: true, residency: "DAY" });
+    mockedApiRequest.mockImplementation(async (path: string, opts?: { method?: string }) => {
+      if (path.includes("/auth/me")) {
+        return { ...SCHOOL_ADMIN_USER, school: { ...SCHOOL_ADMIN_USER.school, hasBoarding: true } };
+      }
+      if (path === "/api/v1/students/st-1") return STUDENT;
+      if (path === "/api/v1/students/st-1/residency" && opts?.method === "PATCH") {
+        throw new ApiError(400, {
+          statusCode: 400,
+          error: "Bad Request",
+          path: "/api/v1/students/st-1/residency",
+          timestamp: new Date().toISOString(),
+          message: "This school has not turned on boarding. Turn it on in Settings first.",
+        });
+      }
+      throw new Error(`unexpected apiRequest call: ${path} ${opts?.method ?? "GET"}`);
+    });
+    const user = userEvent.setup();
+    renderDetailPage();
+
+    const select = await screen.findByLabelText("Residency");
+    await user.selectOptions(select, "BOARDING");
+
+    expect(await screen.findByText("This school has not turned on boarding. Turn it on in Settings first.")).toBeInTheDocument();
   });
 });
 

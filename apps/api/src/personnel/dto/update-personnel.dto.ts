@@ -1,7 +1,8 @@
 import { IsEnum, IsIn, IsOptional, IsString, MinLength } from "class-validator";
 import { JobTitle, UserRole, UserStatus } from "@prisma/client";
 
-const PERSONNEL_ASSIGNABLE_ROLES = [UserRole.PROPRIETOR, UserRole.SCHOOL_ADMIN, UserRole.TEACHER] as const;
+// BURSAR added v0.10 step 1 (SPEC_V0.10.md §2) — see create-personnel.dto.ts.
+const PERSONNEL_ASSIGNABLE_ROLES = [UserRole.PROPRIETOR, UserRole.SCHOOL_ADMIN, UserRole.TEACHER, UserRole.BURSAR] as const;
 
 export class UpdatePersonnelDto {
   @IsOptional()

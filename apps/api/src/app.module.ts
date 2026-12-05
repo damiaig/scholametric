@@ -30,6 +30,7 @@ import { CalendarModule } from "./calendar/calendar.module";
 import { HomeworkModule } from "./homework/homework.module";
 import { LessonModule } from "./lessons/lesson.module";
 import { StorageModule } from "./storage/storage.module";
+import { FeesModule } from "./fees/fees.module";
 import { TenantModule } from "./common/tenant/tenant.module";
 import { AppThrottlerGuard } from "./common/guards/app-throttler.guard";
 import { JwtAuthGuard } from "./common/guards/jwt-auth.guard";
@@ -74,6 +75,7 @@ import { AuditInterceptor } from "./common/interceptors/audit.interceptor";
     HomeworkModule,
     LessonModule,
     StorageModule,
+    FeesModule,
   ],
   providers: [
     // Order matters — Nest runs global APP_GUARDs in registration order:

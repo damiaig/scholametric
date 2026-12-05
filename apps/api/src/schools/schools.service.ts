@@ -1,10 +1,11 @@
-import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import bcrypt from "bcrypt";
 import type { School, User } from "@prisma/client";
 import { UserRole } from "@prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
 import { paginate, Paginated } from "../common/pagination/paginate";
 import { throwIfUniqueConstraint } from "../common/prisma/prisma-errors";
+import { runLockedTransaction } from "../common/prisma/locked-transaction";
 import { BCRYPT_COST } from "../auth/auth.constants";
 import type { AuthenticatedUser } from "../common/types/authenticated-user";
 import { CreateSchoolDto } from "./dto/create-school.dto";
@@ -85,6 +86,45 @@ export class SchoolsService {
 
     await this.findOne(id);
     return this.prisma.school.update({ where: { id }, data: dto });
+  }
+
+  // v0.10 step 1 (SPEC_V0.10.md §4) — the caller's own school only, never
+  // SUPER_ADMIN (enforced by @Roles on the controller, not re-checked here
+  // — same division of labor as the rest of this class). Refuses (409) to
+  // turn boarding off while any student is still BOARDING: silently
+  // leaving those students' residency as-is would make the UI claim "this
+  // school has no boarders" while boarder fee schedules/charges for them
+  // still exist underneath.
+  //
+  // v0.10 step 1 review — check-then-write race: without a lock, this
+  // check (count BOARDING students) and StudentsService.setResidency's own
+  // check (read hasBoarding) can each read a stale "safe" state while the
+  // other's write is in flight, landing on a BOARDING student at a school
+  // with hasBoarding: false. Both methods lock the SAME row (this school)
+  // with SELECT ... FOR UPDATE before checking, so they serialize against
+  // each other regardless of which one runs first. Verified against a
+  // concurrent Promise.all in fee-schedules.e2e-spec.ts.
+  async setHasBoarding(id: string, hasBoarding: boolean, caller: AuthenticatedUser): Promise<School> {
+    if (id !== caller.schoolId) {
+      throw new NotFoundException("School not found.");
+    }
+
+    return runLockedTransaction(this.prisma, async (tx) => {
+      await tx.$queryRaw`SELECT id FROM schools WHERE id = ${id}::uuid FOR UPDATE`;
+
+      if (!hasBoarding) {
+        const boardingCount = await tx.student.count({
+          where: { schoolId: id, residency: "BOARDING", deletedAt: null },
+        });
+        if (boardingCount > 0) {
+          throw new ConflictException(
+            `Cannot turn off boarding while ${boardingCount} student${boardingCount === 1 ? "" : "s"} ${boardingCount === 1 ? "is" : "are"} still marked boarding. Change their residency to day first.`,
+          );
+        }
+      }
+
+      return tx.school.update({ where: { id }, data: { hasBoarding } });
+    });
   }
 
   private toAdminSummary(user: User) {

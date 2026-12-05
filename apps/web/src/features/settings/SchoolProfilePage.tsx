@@ -4,6 +4,7 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { CheckCircle2 } from "lucide-react";
 import { updateSchoolSchema, type CurrentUserSchool, type UpdateSchoolInput } from "@scholametric/shared";
 import { Card, CardContent } from "../../components/ui/card";
+import { Checkbox } from "../../components/ui/checkbox";
 import { Input } from "../../components/ui/input";
 import { Label } from "../../components/ui/label";
 import { Button } from "../../components/ui/button";
@@ -13,7 +14,7 @@ import { getErrorMessage } from "../../lib/api-client";
 import { normalizeOptionalString } from "../../lib/normalize-optional";
 import { isSchoolAdmin } from "../../lib/roles";
 import { useCurrentUser } from "../shell/use-current-user";
-import { useUpdateSchool } from "./use-school";
+import { useUpdateSchool, useSetSchoolHasBoarding } from "./use-school";
 
 const SCHOOL_TYPE_LABELS: Record<string, string> = {
   NURSERY_PRIMARY: "Nursery & Primary",
@@ -35,6 +36,7 @@ export function SchoolProfilePage() {
   const school = currentUser.data?.school;
   const canEdit = isSchoolAdmin(currentUser.data?.role);
   const updateSchool = useUpdateSchool(school?.id ?? "");
+  const setHasBoarding = useSetSchoolHasBoarding(school?.id ?? "");
 
   const {
     register,
@@ -141,6 +143,31 @@ export function SchoolProfilePage() {
               </div>
             )}
           </form>
+        </CardContent>
+      </Card>
+
+      {/* v0.10 step 1 (SPEC_V0.10.md §4) — a standalone toggle, not part of
+          the form above: it saves immediately on change, same pattern as
+          ClassSchoolDaysSection's own includesSaturday checkbox. Turning it
+          off while any student is still BOARDING is refused by the API
+          (409); that sentence surfaces below, not special-cased here. */}
+      <Card>
+        <CardContent className="flex flex-col gap-2 p-6">
+          <div className="flex items-center gap-2">
+            <Checkbox
+              id="school-has-boarding"
+              checked={school.hasBoarding ?? false}
+              disabled={!canEdit || setHasBoarding.isPending}
+              onChange={(event) => setHasBoarding.mutate({ hasBoarding: event.target.checked })}
+            />
+            <Label htmlFor="school-has-boarding">This school has boarding students</Label>
+            {setHasBoarding.isPending && <Spinner className="h-3.5 w-3.5" />}
+          </div>
+          {setHasBoarding.isError && (
+            <p role="alert" className="text-sm text-danger">
+              {getErrorMessage(setHasBoarding.error)}
+            </p>
+          )}
         </CardContent>
       </Card>
     </div>

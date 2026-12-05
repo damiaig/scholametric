@@ -93,11 +93,14 @@ Violating tenancy is a data breach, not a bug. Treat it accordingly.
   except: `POST /auth/login`, `POST /auth/refresh`, `GET /health`.
   Public endpoints must be explicitly marked with a `@Public()` decorator.
 - Authorization uses a `@Roles(...)` decorator + `RolesGuard`. Roles:
-  `SUPER_ADMIN`, `PROPRIETOR`, `SCHOOL_ADMIN`, `TEACHER`, `PARENT`, `STUDENT`
-  (`PROPRIETOR` added in v0.2 — identical access to `SCHOOL_ADMIN` everywhere
-  except where a version's spec explicitly splits them, e.g. v0.4's
-  owner-only publish actions; `PARENT`/`STUDENT` remain unusable until their
-  accounts ship in v0.9 — the enum ships complete).
+  `SUPER_ADMIN`, `PROPRIETOR`, `SCHOOL_ADMIN`, `TEACHER`, `BURSAR`, `PARENT`,
+  `STUDENT` (`PROPRIETOR` added in v0.2 — identical access to `SCHOOL_ADMIN`
+  everywhere except where a version's spec explicitly splits them, e.g.
+  v0.4's owner-only publish actions; `PARENT`/`STUDENT` remain unusable
+  until their accounts ship in v0.9).
+  **2026-12-05: `UserRole.BURSAR` added in v0.10 (fees). The enum is no
+  longer complete; the future general Roles & Permissions version replaces
+  this role with a configuration.**
 - Every mutation endpoint has a class-validator DTO. No `@Body() body: any`.
 - API responses use a consistent envelope:
   - Success: the resource or `{ items, total, page, pageSize }` for lists.

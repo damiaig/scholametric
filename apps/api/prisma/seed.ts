@@ -211,6 +211,37 @@ async function seedStaffUser(schoolId: string, prefix: string, sequence: number,
   return user;
 }
 
+// v0.10 step 1 review — re-running the seed must never change item ids
+// (a dev session may already be pointing a browser tab or a test fixture
+// at them). Idempotent on the schedule's unique key (school, term, class
+// level, residency): if the schedule already exists, its items are left
+// completely untouched — no delete, no upsert, nothing — rather than
+// reconciling against the `items` argument on every run.
+async function seedFeeSchedule(
+  schoolId: string,
+  termId: string,
+  classLevelId: string,
+  residency: "DAY" | "BOARDING",
+  items: { name: string; amountKobo: number }[],
+) {
+  const existing = await prisma.feeSchedule.findUnique({
+    where: { schoolId_termId_classLevelId_residency: { schoolId, termId, classLevelId, residency } },
+  });
+  if (existing) return existing;
+
+  const schedule = await prisma.feeSchedule.create({ data: { schoolId, termId, classLevelId, residency } });
+  await prisma.feeScheduleItem.createMany({
+    data: items.map((item, index) => ({
+      schoolId,
+      scheduleId: schedule.id,
+      name: item.name,
+      amountKobo: item.amountKobo,
+      position: index,
+    })),
+  });
+  return schedule;
+}
+
 /** Creates every subject and its subject_class_levels mappings; returns subject name -> id. */
 async function seedSubjects(
   schoolId: string,
@@ -875,12 +906,16 @@ async function main() {
 
   const sunrise = await prisma.school.upsert({
     where: { slug: "sunrise" },
-    update: {},
+    // v0.10 step 1 (SPEC_V0.10.md §4) — `update` forces this on even for
+    // a DB that already has this row from before this version, same
+    // re-runnable-seed convention as everything else here.
+    update: { hasBoarding: true },
     create: {
       name: "Sunrise College",
       slug: "sunrise",
       type: SchoolType.SECONDARY,
       status: "ACTIVE",
+      hasBoarding: true,
     },
   });
   const sunriseAdmin = await prisma.user.upsert({
@@ -947,6 +982,47 @@ async function main() {
     const teacherUser = await seedStaffUser(sunrise.id, "SUN", 3 + i, SUNRISE_TEACHERS[i], UserRole.TEACHER);
     sunriseTeacherUserIds.push(teacherUser.id);
   }
+
+  // v0.10 step 1 (SPEC_V0.10.md §2/§4) — the Bursar login the walk uses,
+  // a few boarders among the already-seeded students, and a day + a
+  // boarding fee schedule for the current term so the walk has something
+  // real to generate charges from in Step 2.
+  await seedStaffUser(
+    sunrise.id,
+    "SUN",
+    3 + SUNRISE_TEACHERS.length,
+    { email: "bursar@sunrise.test", firstName: "Chidi", lastName: "Eze", jobTitle: JobTitle.BURSAR, qualification: "B.Sc Accounting", phone: "+2348030000009" },
+    UserRole.BURSAR,
+  );
+
+  // v0.10 step 1 review — these three are the first three entries of
+  // SUNRISE_STUDENTS (Oluwaseun Adeyemi, Chiamaka Okafor, Ibrahim
+  // Mohammed): seedStudents() generates admission numbers deterministically
+  // as `${prefix}/2026/${index+1, zero-padded to 4 digits}`, so these exist
+  // as long as that array has at least 3 entries (it has 25). Still fails
+  // loudly rather than assuming that holds forever.
+  const SUNRISE_BOARDING_ADMISSION_NUMBERS = ["SUN/2026/0001", "SUN/2026/0002", "SUN/2026/0003"];
+  const boardingUpdate = await prisma.student.updateMany({
+    where: { schoolId: sunrise.id, admissionNumber: { in: SUNRISE_BOARDING_ADMISSION_NUMBERS } },
+    data: { residency: "BOARDING" },
+  });
+  if (boardingUpdate.count !== SUNRISE_BOARDING_ADMISSION_NUMBERS.length) {
+    throw new Error(
+      `Expected to mark ${SUNRISE_BOARDING_ADMISSION_NUMBERS.length} Sunrise students as BOARDING (${SUNRISE_BOARDING_ADMISSION_NUMBERS.join(", ")}), but only matched ${boardingUpdate.count}. SUNRISE_STUDENTS may have changed — fix the admission numbers above before re-running.`,
+    );
+  }
+
+  await seedFeeSchedule(sunrise.id, sunriseAcademics.termIds[TermName.FIRST], sunriseAcademics.classLevels["JSS 1"], "DAY", [
+    { name: "Tuition", amountKobo: 15_000_00 },
+    { name: "PTA levy", amountKobo: 500_00 },
+    { name: "Books", amountKobo: 1_000_00 },
+  ]);
+  await seedFeeSchedule(sunrise.id, sunriseAcademics.termIds[TermName.FIRST], sunriseAcademics.classLevels["JSS 1"], "BOARDING", [
+    { name: "Tuition", amountKobo: 15_000_00 },
+    { name: "Boarding", amountKobo: 25_000_00 },
+    { name: "PTA levy", amountKobo: 500_00 },
+    { name: "Books", amountKobo: 1_000_00 },
+  ]);
 
   const sunriseSubjectIds = await seedSubjects(sunrise.id, sunriseAcademics.classLevels, SUNRISE_SUBJECTS);
 
