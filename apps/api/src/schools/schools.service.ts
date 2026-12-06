@@ -110,7 +110,13 @@ export class SchoolsService {
     }
 
     return runLockedTransaction(this.prisma, async (tx) => {
-      await tx.$queryRaw`SELECT id FROM schools WHERE id = ${id}::uuid FOR UPDATE`;
+      // FOR NO KEY UPDATE, not FOR UPDATE — this row is referenced by many
+      // FK children (students, fee_schedules, ...) whose own inserts/updates
+      // take a FOR KEY SHARE lock on this parent row to enforce the FK.
+      // FOR UPDATE would needlessly block those; FOR NO KEY UPDATE still
+      // conflicts with itself (and with setResidency's own NO KEY UPDATE),
+      // which is the only conflict this lock exists to serialize.
+      await tx.$queryRaw`SELECT id FROM schools WHERE id = ${id}::uuid FOR NO KEY UPDATE`;
 
       if (!hasBoarding) {
         const boardingCount = await tx.student.count({

@@ -202,16 +202,17 @@ export class StudentsService {
   // this is a defense-in-depth check, not the only one.
   //
   // v0.10 step 1 review — locks the SAME row (this school) with
-  // SELECT ... FOR UPDATE that SchoolsService.setHasBoarding locks, so the
-  // two check-then-write paths serialize against each other instead of
-  // each reading a stale "safe" state while the other's write is in
-  // flight. See that method's own comment for the full race description.
+  // SELECT ... FOR NO KEY UPDATE that SchoolsService.setHasBoarding locks,
+  // so the two check-then-write paths serialize against each other instead
+  // of each reading a stale "safe" state while the other's write is in
+  // flight. See that method's own comment for the full race description
+  // and for why NO KEY UPDATE, not plain UPDATE.
   async setResidency(id: string, dto: UpdateStudentResidencyDto): Promise<Student> {
     const schoolId = this.tenantContext.schoolId;
     await this.findOneOrThrow(schoolId, id);
 
     return runLockedTransaction(this.prisma, async (tx) => {
-      await tx.$queryRaw`SELECT id FROM schools WHERE id = ${schoolId}::uuid FOR UPDATE`;
+      await tx.$queryRaw`SELECT id FROM schools WHERE id = ${schoolId}::uuid FOR NO KEY UPDATE`;
 
       if (dto.residency === "BOARDING") {
         const school = await tx.school.findUniqueOrThrow({ where: { id: schoolId } });

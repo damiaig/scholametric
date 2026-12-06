@@ -9300,3 +9300,26 @@ this was a pre-existing gap for every role, not something v0.10 introduced, just
 own BURSAR test happened to go looking for first. New test controls the `/auth/me` response's
 timing directly (a deferred promise) to assert zero other requests fire during that window,
 then resolves it and asserts the BURSAR redirect.
+
+## 2026-12-06 — v0.10 step 1 review round 3: `schools`-row lock takes `FOR NO KEY UPDATE`, not `FOR UPDATE`
+
+`SchoolsService.setHasBoarding` and `StudentsService.setResidency` each lock the same `schools`
+row before their check-then-write. `FOR UPDATE` is the strongest row lock Postgres has and
+conflicts with `FOR KEY SHARE` — the lock Postgres itself takes on a *referenced* row whenever
+any child row's own insert/update needs to verify the FK still holds (every `students` and
+`fee_schedules` insert against this school does this). `schools` rows are referenced by FK from
+several tables, so `FOR UPDATE` here would serialize against unrelated child-table writes that
+have nothing to do with the boarding invariant. `FOR NO KEY UPDATE` is the weaker mode meant for
+exactly this shape — it still conflicts with another `FOR NO KEY UPDATE` (so the two methods
+still serialize against each other, which is the only conflict this lock exists for) and with
+`FOR UPDATE`, but not with `FOR KEY SHARE`. No application behavior changes.
+
+Verification gap, reported rather than papered over: local Docker Desktop's VM was unresponsive
+when this change was made (confirmed via repeated `docker info` polls; the earlier restart
+procedure — force-killing and relaunching the Docker Desktop processes — was blocked by the
+harness's own auto-mode classifier this session, reason "Destructive or Unwanted Actions", so it
+was not attempted a second time without asking). `pnpm typecheck` and `pnpm lint` ran clean
+locally; the concurrent `setHasBoarding`/`setResidency` e2e test (`fee-schedules.e2e-spec.ts`)
+was **not** rerun locally as asked — it will run on CI instead, which uses its own Postgres
+service container and does not depend on local Docker Desktop. Flagged for the user to confirm
+CI is green on this commit before treating the hardening as proven.
