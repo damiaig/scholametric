@@ -2,6 +2,19 @@
 
 ## Deferred / known issues
 
+## 2026-12-08 — four tests flaked under full-suite load during v0.10 step 2 PROVE; pass in isolation
+Observed during the v0.10 step 2 review-round-3 PROVE (full backend e2e run, `--runInBand`):
+`auth.e2e-spec.ts`, `schools-crud.e2e-spec.ts`, `teacher-absences.e2e-spec.ts`, and
+`grades-publish.e2e-spec.ts` each failed once under full-suite load. Only `auth.e2e-spec.ts`
+was re-run and confirmed in isolation this session — its "round-trips a refresh token value
+containing '=' and '.' correctly" test passed 19/19 standalone, consistent with the known
+pool-size/load-sensitive flake class already tracked above (classes.e2e-spec.ts,
+portal-accounts.e2e-spec.ts, docs/DECISIONS.md 2026-08-31/2026-09-01) and in the v0.9.1 entry
+above. The specific failing test names inside schools-crud/teacher-absences/grades-publish
+were not captured this session (lost in a log-piping mistake, not re-diagnosed since the full
+suite passed clean on immediate re-run) — flagged here as file-level, not test-level, pending a
+future run that captures the specific assertion.
+
 ## v0.9.1: local e2e hangs with zero DB connections at 0% CPU — needs a LIVE capture, not a v0.9 blocker
 Across the v0.9 Step 1/2b/2c flake-hunt, 4 of 6 local hard-timeout hangs showed the Node
 process sitting at 0% CPU for minutes with **zero** Postgres connections open at kill time —

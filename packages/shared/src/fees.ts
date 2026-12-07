@@ -81,3 +81,95 @@ export interface FeesStudentListItem {
   classArmLabel: string | null;
   residency: StudentResidency;
 }
+
+// v0.10 step 2 (SPEC_V0.10.md §4) — mirrors the Prisma enum. PAYMENT and
+// REFUND have no write path until Step 3; listed now so this union is
+// already the complete shape every reader (balance/FIFO math, future UI)
+// will ever see.
+export type LedgerEntryType = "CHARGE" | "ADJUSTMENT" | "PAYMENT" | "REFUND" | "REVERSAL";
+
+// v0.10 step 2 review — a separate ceiling from MAX_FEE_ITEM_KOBO on
+// purpose: a single payment is a different risk shape from a schedule's
+// fixed line items (Step 3 sets the payment ceiling separately when it
+// adds that write path; this one bounds a single adjustment only).
+export const MAX_ADJUSTMENT_KOBO = 1_000_000_00;
+
+// POST /fees/charges/generate — exactly one of classArmId/studentId.
+export const generateChargesSchema = z
+  .object({
+    termId: z.string().uuid(),
+    classArmId: z.string().uuid().optional(),
+    studentId: z.string().uuid().optional(),
+  })
+  .refine((data) => Boolean(data.classArmId) !== Boolean(data.studentId), {
+    message: "Provide exactly one of classArmId or studentId.",
+  });
+export type GenerateChargesInput = z.infer<typeof generateChargesSchema>;
+
+// v0.10 step 2 review, item 1 — a 4th bucket next to created/alreadyComplete/
+// unmatched: covers BOTH a residency change and a class-level change after
+// charges already exist for this student+term under a different schedule.
+// A single-student generate call maps each bucket to a response status
+// (see FeesService.generateCharges): created -> 201, scheduleChanged ->
+// 409, unmatched/inactive -> 400, failed -> 503. A class-arm call always
+// 200/201s with every bucket reported, never erroring the whole batch.
+export interface GenerateChargesReport {
+  // The student or class arm this call targeted — the entity id the
+  // AuditInterceptor keys the audit_logs row off, not a fabricated id.
+  id: string;
+  created: { studentId: string; count: number }[];
+  alreadyComplete: string[];
+  scheduleChanged: string[];
+  unmatched: string[];
+  skippedInactive: string[];
+  // Review item 2 — a per-student retryable failure (e.g. a lock timeout);
+  // the arm batch continues past it rather than aborting the whole call.
+  failed: string[];
+}
+
+// POST /fees/students/:id/adjustments — termId required (review item 2: the
+// adjustment cap is scoped to one term), reason required and non-blank
+// after trimming (mirrors the DB CHECK constraint), entryDate optional
+// (defaults to schoolToday() server-side) and never in the future.
+export const createAdjustmentSchema = z.object({
+  termId: z.string().uuid(),
+  amountKobo: z.number().int().positive().max(MAX_ADJUSTMENT_KOBO, "Amount is too large"),
+  reason: z.string().trim().min(1, "A reason is required"),
+  entryDate: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, "entryDate must be YYYY-MM-DD")
+    .optional(),
+});
+export type CreateAdjustmentInput = z.infer<typeof createAdjustmentSchema>;
+
+export interface LedgerEntryRecord {
+  id: string;
+  type: LedgerEntryType;
+  termId: string | null;
+  amountKobo: number;
+  description: string | null;
+  scheduleItemId: string | null;
+  reversesEntryId: string | null;
+  reason: string | null;
+  entryDate: string;
+  recordedByUserId: string;
+  createdAt: string;
+}
+
+// GET /fees/students/:id/ledger — review item 4: perTerm covers only the
+// terms that have charges; creditKobo is money paid in beyond what any
+// term's charges account for (leftover payment pool minus net refunds),
+// and balanceKobo == sum(perTerm[].outstandingKobo) - creditKobo always
+// (property-tested in ledger-math.spec.ts).
+export interface TermBreakdown {
+  termId: string;
+  chargedKobo: number;
+  adjustedKobo: number;
+  outstandingKobo: number;
+}
+
+export interface LedgerBalance {
+  balanceKobo: number;
+  creditKobo: number;
+  perTerm: TermBreakdown[];
+}

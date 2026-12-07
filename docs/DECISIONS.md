@@ -9323,3 +9323,158 @@ locally; the concurrent `setHasBoarding`/`setResidency` e2e test (`fee-schedules
 was **not** rerun locally as asked — it will run on CI instead, which uses its own Postgres
 service container and does not depend on local Docker Desktop. Flagged for the user to confirm
 CI is green on this commit before treating the hardening as proven.
+
+## 2026-12-07 — v0.10 step 2: `ledger_entries` migration hand-written, not `migrate dev`-generated
+
+Docker Desktop was unavailable for this entire build (same outage as the step 1 round-3 entry
+above, never resolved locally). `prisma migrate dev --create-only` needs a live dev database to
+diff against and could not run at all. The migration
+(`20261207090000_v0_10_step2_ledger_entries`) was written by hand, following this repo's own
+established Prisma-generated SQL conventions exactly (cross-checked against the step1b
+migration's CreateEnum/CreateTable/CreateIndex/AddForeignKey shapes). **Not yet verified** with
+`prisma migrate diff` against a disposable shadow database — owed once Docker is back. CLAUDE.md
+§5 now states the `--create-only`-and-review rule explicitly for any migration with raw SQL
+outside the DSL, rather than relying on this migration's own comment being remembered next time.
+
+## 2026-12-07 — v0.10 step 2: a mid-term residency/class-level switch never retroactively changes a term's charges
+
+If a student already has CHARGE rows for a term under schedule A, and their residency or
+enrollment later resolves to a different schedule B, `generateCharges` creates nothing further
+for that term under EITHER schedule — not even B's items the student was never charged for.
+Reported as the `scheduleChanged` bucket (409 for a single-student call). The switch takes
+effect starting the NEXT term generated, never the one already in progress. Reason: a schedule
+mid-term is a snapshot of what was actually owed at generation time; letting a later residency
+change silently add or swap charges would rewrite history the Bursar already acted on (sent
+receipts against, etc.) without an explicit adjustment. A genuine correction for the current
+term is a new charge or an adjustment, per SPEC_V0.10.md §4's own rule for schedule edits —
+applied here to residency/class-level changes too, for the same reason.
+
+## 2026-12-07 — v0.10 step 2: `generateCharges`' audit entityId is the targeted student or class arm, not a fabricated id
+
+`AuditInterceptor` keys every audit_logs row off `response.id` (see its own doc comment) — a
+contract every other audited route in this codebase satisfies with a real created/updated
+resource's id. `generateCharges`' response is a multi-bucket report with no single row of its
+own. Rather than extend the interceptor's contract for one route, or fabricate a batch id nothing
+else references, the response's top-level `id` is the student or class arm the call actually
+targeted (`dto.studentId ?? dto.classArmId`) — a real, meaningful entity id, not a workaround.
+
+## 2026-12-07 — v0.10 step 2: the `createMany` P2002 backstop (idempotency partial index) folds into `alreadyComplete`, not `failed`
+
+Review item 6 asked for `createMany` of exactly the missing items, with the partial unique index
+as a backstop and a caught `P2002`. The advisory lock already serializes same-student
+generation, so this path should not be reachable in practice — if it ever fires, it means the
+database already has the charge the code was about to insert, which is functionally identical to
+the ordinary `alreadyComplete` case (nothing new happened), not a retryable failure. `failed` is
+reserved for genuine lock-contention/pool-exhaustion errors (`AllExceptionsFilter.
+mapLockContentionError`, reused directly rather than re-implemented).
+
+## 2026-12-07 — v0.10 step 2 review item 5: personnel "removal" never trips `LedgerEntry.recordedByUserId`'s FK
+
+Investigated rather than assumed: no code path in this codebase hard-deletes OR soft-deletes a
+`users` row. `PersonnelService.update()`'s only "removal" verb is `status: DISABLED` — a plain
+column flip; the row, and everything FK-referencing it (now including
+`ledger_entries.recorded_by_user_id`, `onDelete: Restrict`), persists forever. Confirmed with a
+live test (`adjustments.e2e-spec.ts`) rather than left as a code-reading claim: deactivating the
+admin who recorded a ledger entry 200s, and the entry's `recordedByUserId` still resolves
+afterward. No code change was needed — this was a non-issue by construction, not a fix.
+
+## 2026-12-07 — v0.10 step 2 review item 5: `ledger_entries` test teardown uses `session_replication_role = replica`, not `deleteMany`
+
+The append-only triggers reject the same `prisma.ledgerEntry.deleteMany(...)` pattern ~10 other
+spec files already use to clean up `audit_logs` — that pattern only ever worked there because
+`audit_logs` has no DB-level block on delete, which is exactly what these triggers exist to add
+for `ledger_entries`. `apps/api/test/ledger-test-helpers.ts` (test-only, never imported from
+`src/`) wraps a scoped `deleteMany` in `SET LOCAL session_replication_role = replica` inside its
+own transaction, disabling both triggers for that one transaction only. **Correction (review
+round 2): TRUNCATE is NOT an escape hatch here** — an earlier draft of this migration left a
+statement-level `BEFORE TRUNCATE` trigger out, on the reasoning that Postgres never fires a
+row-level trigger for `TRUNCATE` and that gap was a deliberate, documented exception for test
+infrastructure. It wasn't: nothing in this codebase's test harness ever calls `TRUNCATE`
+(confirmed by grepping `apps/api/test/` — `global-setup.ts` does `DROP DATABASE`/`CREATE DATABASE`
+for a full reset, never `TRUNCATE`), so there was no reason to leave it open, and doing so would
+have made the "append-only" guarantee false for anyone who ran `TRUNCATE ledger_entries` by hand.
+The migration now adds a second, statement-level trigger using the same function, closing this
+gap — `TRUNCATE` is rejected identically to `UPDATE`/`DELETE`. `session_replication_role` remains
+the only way to bypass either trigger, and only for a scoped subset of rows, not the whole table.
+Must run before deleting any parent row (student, fee_schedule_item) a kept charge still
+references, or the parent's own FK blocks first.
+
+## 2026-12-07 — v0.10 step 2: `schools`/`fee_schedule_items` FK from `ledger_entries` is explicit `RESTRICT`, overriding Prisma's optional-field default
+
+`LedgerEntry.termId` and `LedgerEntry.scheduleItemId` are both optional columns (only
+CHARGE/ADJUSTMENT require them, enforced by a raw CHECK, not `NOT NULL`). Prisma's computed
+default `onDelete` for an optional relation is `SetNull` — which would silently null out a
+CHARGE row's required `schedule_item_id`/`term_id` on a parent delete, immediately violating that
+same CHECK constraint and surfacing as a confusing constraint-violation error instead of a clean
+FK-restrict one. Both relations specify `onDelete: Restrict` explicitly. No code path deletes a
+`Term` or a `FeeScheduleItem` with charges against it today (the latter is actively blocked by
+this same FK, the former was simply never built), so this is a latent-correctness fix, not a
+currently-reachable bug.
+
+## 2026-12-07 — PROVE finding: two real bugs, found and fixed via the mutation check and the live e2e run
+
+**1. `entryDate` write bug (production code, both new write paths).** `generateChargesForOneStudent`
+and `createAdjustment` both passed `schoolToday()`'s plain `"YYYY-MM-DD"` string straight into
+`tx.ledgerEntry.create()`/`createMany()` for `entryDate` (`@db.Date`). Prisma's client rejects a
+bare date string for a `@db.Date` field ("premature end of input, expected ISO-8601 DateTime") —
+every real charge generation and adjustment call was broken. Caught immediately by the full e2e
+run (not by typecheck/lint, which can't see this — the field is typed `string` on the DTO side and
+Prisma's own generated types accept `Date | string` for `@db.Date` inputs, so this doesn't surface
+as a type error). Fixed with this codebase's own established conversion
+(`homework.service.ts`'s `new Date(\`${d}T00:00:00Z\`)`) at both write sites, and in the three test
+files that seed `ledger_entries` rows directly via Prisma with the same bare-string mistake.
+
+**2. The concurrent boarding test was vacuously passing (test-only, pre-existing since the test was
+first written in Step 1).** The PROVE mutation check (remove both `FOR NO KEY UPDATE` lines, confirm
+the test fails, restore) came back GREEN — the test still passed with the lock deleted, even after
+widening the race window with an artificial 200ms delay and running 200 iterations. Investigated
+rather than accepted: direct logging of both concurrent calls' real response bodies showed
+`PATCH /schools/:id/has-boarding` 409ing every single iteration with "3 students are still marked
+boarding" — `prisma/seed.ts` marks 3 OTHER Sunrise students BOARDING, and this test's own reset
+only ever touched `scratchStudentId`, never those three. `setHasBoarding`'s `boardingCount` check
+was failing for a reason that had nothing to do with the lock, on every iteration, making
+"both succeed" structurally unreachable regardless of whether the lock existed — the test has been
+a false positive through every previous review round. Fixed by clearing every BOARDING student at
+the school before each iteration (not just the scratch one) and restoring the real seeded set once
+at the end. Re-ran the mutation check against the FIXED test: lock removed -> fails reliably (first
+iteration, with or without the artificial delay); lock restored -> passes. This is now a real proof,
+not an accidental one. Full method in the PROVE report sent with this commit.
+
+## 2026-12-08 — v0.10 step 2 review round 3: a real FIFO bug caught only because the property test's
+oracle was widened to check per-term, not just the sum
+
+**`computeFifoTermBreakdown` netted a refund against the LEFTOVER credit, not against the pool
+before distribution.** The old code took `pool = max(netPayments, 0)`, ran the FIFO distribution
+across terms, and only then computed `creditKobo = leftoverPool - netRefunds`. A refund un-pays
+money that may already have been (incorrectly) applied to a later term's charge during
+distribution, so subtracting it only at the end double-counts the payment: it both pays down a
+term's outstanding balance in full AND still gets credited at face value, with the refund
+deducted from the same pot a second time. Concretely: charge T1 60, pay 100, refund 40, charge
+T2 50 used to produce T1 outstanding 0, T2 outstanding 10, credit -40 (wrong) instead of the
+correct T1 outstanding 0, T2 outstanding 50, credit 0. Fixed by netting
+`pool = netPayments - netRefunds` once, up front, before any distribution, and only ever applying
+a *positive* pool; a non-positive pool (refunds matching or exceeding net payments, which can
+happen if a payment is reversed after its refund already went out) applies nothing and surfaces
+as a negative `creditKobo` instead.
+
+This bug did NOT violate the existing property test's invariant (`balance == sum(outstanding) -
+creditKobo`) — that identity is a pure conservation law that holds for any split between
+outstanding and credit that moves the same total, including the buggy one, whenever net payments
+are non-negative (true of every state the write path can produce). It only moved money between
+the WRONG term's outstanding and the credit figure. `ledger-math.spec.ts`'s property test now also
+checks each term's `outstandingKobo` against an independently-written per-term oracle, not only
+the sum — the sum-only check would still pass today even with this exact bug reintroduced.
+
+**Also this round (review round 3, same pass):** a `BEFORE INSERT` trigger on `ledger_entries`
+validating every REVERSAL row against the entry it targets (same school/student, type in
+PAYMENT/REFUND/ADJUSTMENT, identical `amount_kobo`) — nothing before this stopped a reversal from
+targeting a CHARGE, another student's entry, or even another REVERSAL row, since the existing
+CHECK constraint can only see the row being inserted, not the one it points to. The CHECK itself
+also gained two forbidden-column clauses (`reverses_entry_id` only on REVERSAL, `schedule_item_id`
+only on CHARGE). `CreateAdjustmentDto.entryDate` gained `@Matches(/^\d{4}-\d{2}-\d{2}$/)` —
+`@IsDateString({ strict: true })` alone still accepted a full ISO timestamp, not just a date-only
+string. `FeesService.generateChargesForOneStudent`'s per-student catch no longer rethrows an
+unexpected (non-lock) error and aborting the whole class-arm batch over one student's problem —
+it logs it and buckets that student as `failed`, same as a lock timeout, so the batch still
+completes and the bug is still visible operationally rather than invisible inside a generic
+bucket.

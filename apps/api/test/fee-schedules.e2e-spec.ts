@@ -168,6 +168,28 @@ describe("Fee schedules + residency + hasBoarding (e2e) — SPEC_V0.10.md §4/§
       expect(remaining.map((item) => item.id).sort()).toEqual(returnedIds.sort());
     });
 
+    it("404s cross-tenant: Hillcrest's admin cannot GET a Sunrise schedule", async () => {
+      const schedule = await prisma.feeSchedule.findFirstOrThrow({
+        where: { schoolId: sunriseId, classLevelId: jss2LevelId, residency: "DAY" },
+      });
+      const response = await request(app.getHttpServer())
+        .get(`/api/v1/fees/schedules/${schedule.id}`)
+        .set(auth(hillcrestAdminToken));
+      expect(response.status).toBe(404);
+    });
+
+    it("404s cross-tenant: Hillcrest's admin cannot PATCH a Sunrise schedule", async () => {
+      const schedule = await prisma.feeSchedule.findFirstOrThrow({
+        where: { schoolId: sunriseId, classLevelId: jss2LevelId, residency: "DAY" },
+        include: { items: true },
+      });
+      const response = await request(app.getHttpServer())
+        .patch(`/api/v1/fees/schedules/${schedule.id}`)
+        .set(auth(hillcrestAdminToken))
+        .send({ items: [{ id: schedule.items[0].id, name: schedule.items[0].name, amountKobo: schedule.items[0].amountKobo }] });
+      expect(response.status).toBe(404);
+    });
+
     it("404s an item id from a different schedule", async () => {
       const daySchedule = await prisma.feeSchedule.findFirstOrThrow({
         where: { schoolId: sunriseId, classLevelId: jss2LevelId, residency: "DAY" },
@@ -224,6 +246,14 @@ describe("Fee schedules + residency + hasBoarding (e2e) — SPEC_V0.10.md §4/§
           .send({ residency: "DAY" });
         expect(response.status).toBe(403);
       }
+    });
+
+    it("404s cross-tenant: Hillcrest's admin cannot set a Sunrise student's residency", async () => {
+      const response = await request(app.getHttpServer())
+        .patch(`/api/v1/students/${scratchStudentId}/residency`)
+        .set(auth(hillcrestAdminToken))
+        .send({ residency: "DAY" });
+      expect(response.status).toBe(404);
     });
   });
 
@@ -377,16 +407,36 @@ describe("Fee schedules + residency + hasBoarding (e2e) — SPEC_V0.10.md §4/§
   });
 
   // v0.10 step 1 review, item 5 — setHasBoarding and setResidency each
-  // lock the SAME school row (SELECT ... FOR UPDATE) before their own
-  // check-then-write, so they serialize against each other regardless of
-  // which request wins the race. Run 10 times: a missing/broken lock
+  // lock the SAME school row (SELECT ... FOR NO KEY UPDATE) before their
+  // own check-then-write, so they serialize against each other regardless
+  // of which request wins the race. Run 10 times: a missing/broken lock
   // wouldn't fail every iteration (depends on exact timing), so a single
   // pass proves little either way — 10 gives a real chance to catch a
   // regression while staying fast.
+  //
+  // v0.10 step 2 PROVE mutation check (2026-12-07) — this test used to
+  // reset only scratchStudentId's own residency between iterations, never
+  // the 3 OTHER students prisma/seed.ts marks BOARDING at Sunrise. That
+  // left setHasBoarding's own boardingCount check seeing 3 (not 0) EVERY
+  // iteration regardless of the race outcome, so it 409'd unconditionally
+  // for a reason that had nothing to do with the lock — the test passed
+  // even with both FOR NO KEY UPDATE lines deliberately deleted (confirmed
+  // directly: logged both calls' real bodies and watched hasBoarding 409
+  // with "3 students are still marked boarding" every time). Fixed by
+  // clearing EVERY boarding student at the school before each iteration,
+  // not just the scratch one, and restoring the real seeded set once at
+  // the end — same restore shape as "succeeds once no student is
+  // BOARDING..." below. Re-verified after the fix: lock removed -> fails
+  // (both succeed) within a few iterations; lock restored -> passes. See
+  // docs/DECISIONS.md.
   describe("concurrency — setHasBoarding and setResidency never both win", () => {
     it("never leaves a BOARDING student at a school with hasBoarding: false", async () => {
+      const originallyBoardingIds = (
+        await prisma.student.findMany({ where: { schoolId: sunriseId, residency: "BOARDING" } })
+      ).map((s) => s.id);
+
       for (let i = 0; i < 10; i++) {
-        await prisma.student.update({ where: { id: scratchStudentId }, data: { residency: "DAY" } });
+        await prisma.student.updateMany({ where: { schoolId: sunriseId, residency: "BOARDING" }, data: { residency: "DAY" } });
         await prisma.school.update({ where: { id: sunriseId }, data: { hasBoarding: true } });
 
         const [residencyResponse, hasBoardingResponse] = await Promise.all([
@@ -415,6 +465,7 @@ describe("Fee schedules + residency + hasBoarding (e2e) — SPEC_V0.10.md §4/§
 
       await prisma.student.update({ where: { id: scratchStudentId }, data: { residency: "DAY" } });
       await prisma.school.update({ where: { id: sunriseId }, data: { hasBoarding: true } });
+      await prisma.student.updateMany({ where: { id: { in: originallyBoardingIds } }, data: { residency: "BOARDING" } });
     });
   });
 
