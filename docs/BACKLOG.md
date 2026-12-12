@@ -2,6 +2,16 @@
 
 ## Deferred / known issues
 
+## 2026-12-12 — unexplained: bursar-negative-sweep's "GET /api/v1/teachers is 403" got a 401 once, under full-suite load only
+One of three fresh-jest-cache full-suite runs during v0.10 step 2 review round 4 PROVE got a 401
+instead of the expected 403 on this one `it.each` case; 6/6 isolated re-runs (33/33 each) and 2/3
+full-suite runs were clean. `JwtAuthGuard` is fully stateless (no DB lookup — see its own
+docstring), so neither token expiry (this is the 2nd test in the file, seconds after `beforeAll`'s
+login, nowhere near the 15m TTL) nor a deleted/disabled user explain a 401 here, and no
+`JWT_ACCESS_SECRET` mismatch was found (grepped for any non-`??=` reassignment — none exists).
+Root cause not found; this is logged as unexplained rather than attributed to a guess. The sweep
+was not loosened.
+
 ## 2026-12-08 — four tests flaked under full-suite load during v0.10 step 2 PROVE; pass in isolation
 Observed during the v0.10 step 2 review-round-3 PROVE (full backend e2e run, `--runInBand`):
 `auth.e2e-spec.ts`, `schools-crud.e2e-spec.ts`, `teacher-absences.e2e-spec.ts`, and
@@ -47,6 +57,14 @@ this process, including its own internal timers — not a reproduction of the or
 minutes-long local flake (this one ran a full day, an obvious sleep/lid-close, not an ambiguous
 short stall), but it confirms the mechanism is real and produces exactly this shape of hang,
 making (a) the more plausible of the two suspects. Still doesn't rule out (b).
+
+**2026-12-12 — seen again**, during v0.10 step 2 review round 4's fresh-jest-cache PROVE:
+`portal-accounts.e2e-spec.ts` (reported duration `5067.014 s`) and `teacher-visibility.e2e-spec.ts`
+(`2184.753 s`) each hit the same signature in one `--cacheDirectory=$(mktemp -d)` full-suite run —
+a first test exceeding its Jest timeout, every later test in the same file cascading into
+connection errors from there. A second and third full-suite run (fresh cache each time) passed
+both files clean in well under a minute each, consistent with a one-off suspend, not a
+regression — neither file was touched by that round's changes.
 
 ## e2e test database never resets between local runs — FIXED (v0.9 Step 2a, 2026-11-19)
 `apps/api/test/global-setup.ts` only created `scholametric_test` if it didn't already exist,

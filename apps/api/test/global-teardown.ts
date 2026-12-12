@@ -28,6 +28,12 @@ export default async function globalTeardown(): Promise<void> {
     // run are the two prisma/seed.ts seeds for Sunrise JSS 1 (DAY +
     // BOARDING) — see seedFeeSchedule's two call sites. Nothing seeds a
     // schedule for Hillcrest, or for any other Sunrise class level.
+    //
+    // This filter must be updated whenever prisma/seed.ts's own
+    // seedFeeSchedule calls change — a new seeded schedule (another class
+    // level, another term, a Hillcrest one) will otherwise fail every
+    // run here, not because a fixture leaked, but because the expected
+    // list in this file fell out of sync with the seed.
     const unexpected = schedules.filter(
       (s) => !(s.school.slug === "sunrise" && s.classLevel.name === "JSS 1" && s.term.name === "FIRST"),
     );
