@@ -95,22 +95,27 @@ describe("POST /fees/charges/generate (e2e) — SPEC_V0.10.md §5/§6", () => {
   });
 
   afterAll(async () => {
-    // v0.10 step 2 review round 4 PROVE (2026-12-11) — per-file leak
-    // assertion: every describe above that uses the real jss3LevelId
-    // (via createScratchSchedule/cleanupFixture) has its own guaranteed
-    // afterAll cleanup, and the "genuinely unexpected per-student error"
-    // fixture now uses its own scratch level entirely — so by the time
-    // this outer afterAll runs (after every nested describe's own), zero
-    // fee_schedule rows should remain under the real JSS 3 level. See
-    // also test/global-teardown.ts for the whole-suite backstop.
-    const leaked = await prisma.feeSchedule.findMany({ where: { schoolId: sunriseId, classLevelId: jss3LevelId } });
-    if (leaked.length > 0) {
-      throw new Error(
-        `charges-generation.e2e-spec.ts leaked fee_schedule row(s) under the real JSS 3 class level: ${leaked.map((s) => `${s.id} (term ${s.termId}, residency ${s.residency})`).join(", ")}`,
-      );
+    // review round 5 — the leak assertion below now runs inside try,
+    // with app.close() in finally: a thrown leak error must never also
+    // leave the Nest app/DB pool connection open behind it.
+    try {
+      // v0.10 step 2 review round 4 PROVE (2026-12-11) — per-file leak
+      // assertion: every describe above that uses the real jss3LevelId
+      // (via createScratchSchedule/cleanupFixture) has its own guaranteed
+      // afterAll cleanup, and the "genuinely unexpected per-student error"
+      // fixture now uses its own scratch level entirely — so by the time
+      // this outer afterAll runs (after every nested describe's own), zero
+      // fee_schedule rows should remain under the real JSS 3 level. See
+      // also test/global-teardown.ts for the whole-suite backstop.
+      const leaked = await prisma.feeSchedule.findMany({ where: { schoolId: sunriseId, classLevelId: jss3LevelId } });
+      if (leaked.length > 0) {
+        throw new Error(
+          `charges-generation.e2e-spec.ts leaked fee_schedule row(s) under the real JSS 3 class level: ${leaked.map((s) => `${s.id} (term ${s.termId}, residency ${s.residency})`).join(", ")}`,
+        );
+      }
+    } finally {
+      await app.close();
     }
-
-    await app.close();
   });
 
   // Cleans up a (arm, schedules, students, enrollments, ledger entries)

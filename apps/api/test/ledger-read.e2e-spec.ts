@@ -67,27 +67,32 @@ describe("GET /fees/students/:id/ledger (e2e) — SPEC_V0.10.md §4/§5/§8", ()
   });
 
   afterAll(async () => {
-    await deleteLedgerEntriesForStudents(prisma, [scratchStudentId]);
-    await prisma.studentEnrollment.deleteMany({ where: { studentId: scratchStudentId } });
-    await prisma.student.delete({ where: { id: scratchStudentId } });
-    await prisma.classArm.deleteMany({ where: { schoolId: sunriseId, classLevelId: jss3LevelId, name: "Ledger Scratch" } });
+    // review round 5 — cleanup and the leak assertion below now run
+    // inside try, with app.close() in finally: a thrown leak error must
+    // never also leave the Nest app/DB pool connection open behind it.
+    try {
+      await deleteLedgerEntriesForStudents(prisma, [scratchStudentId]);
+      await prisma.studentEnrollment.deleteMany({ where: { studentId: scratchStudentId } });
+      await prisma.student.delete({ where: { id: scratchStudentId } });
+      await prisma.classArm.deleteMany({ where: { schoolId: sunriseId, classLevelId: jss3LevelId, name: "Ledger Scratch" } });
 
-    // v0.10 step 2 review round 4 PROVE (2026-12-11) — per-file leak
-    // assertion: every fixture above now keys its own schedules off a
-    // scratch class level it creates and deletes itself, so by the time
-    // every nested describe's own afterAll has run (which happens before
-    // this outer one, per Jest's hook ordering), NOTHING in this file
-    // should ever leave a fee_schedule under the real jss3LevelId. This
-    // is the regression guard for that invariant — see also
-    // test/global-teardown.ts for the whole-suite backstop.
-    const leaked = await prisma.feeSchedule.findMany({ where: { schoolId: sunriseId, classLevelId: jss3LevelId } });
-    if (leaked.length > 0) {
-      throw new Error(
-        `ledger-read.e2e-spec.ts leaked fee_schedule row(s) under the real JSS 3 class level: ${leaked.map((s) => `${s.id} (term ${s.termId}, residency ${s.residency})`).join(", ")}`,
-      );
+      // v0.10 step 2 review round 4 PROVE (2026-12-11) — per-file leak
+      // assertion: every fixture above now keys its own schedules off a
+      // scratch class level it creates and deletes itself, so by the time
+      // every nested describe's own afterAll has run (which happens before
+      // this outer one, per Jest's hook ordering), NOTHING in this file
+      // should ever leave a fee_schedule under the real jss3LevelId. This
+      // is the regression guard for that invariant — see also
+      // test/global-teardown.ts for the whole-suite backstop.
+      const leaked = await prisma.feeSchedule.findMany({ where: { schoolId: sunriseId, classLevelId: jss3LevelId } });
+      if (leaked.length > 0) {
+        throw new Error(
+          `ledger-read.e2e-spec.ts leaked fee_schedule row(s) under the real JSS 3 class level: ${leaked.map((s) => `${s.id} (term ${s.termId}, residency ${s.residency})`).join(", ")}`,
+        );
+      }
+    } finally {
+      await app.close();
     }
-
-    await app.close();
   });
 
   interface SeedEntryInput {
@@ -238,17 +243,27 @@ describe("GET /fees/students/:id/ledger (e2e) — SPEC_V0.10.md §4/§5/§8", ()
       // runs even if an assertion below throws — the previous inline,
       // unguarded cleanup after these same assertions is exactly the
       // pattern that let a different fixture leak into a later test file.
-      const level = await prisma.classLevel.create({ data: { schoolId: sunriseId, name: "Ledger Money Scratch Level", rank: 901 } });
-      const schedule = await prisma.feeSchedule.create({
-        data: { schoolId: sunriseId, termId: firstTermId, classLevelId: level.id, residency: "DAY" },
-      });
+      // review round 5 — creation moved INSIDE the try too: if the level
+      // or schedule create itself had thrown while still outside, the
+      // finally never ran at all and whatever one of them that DID
+      // succeed would leak with zero cleanup. Each delete below is
+      // guarded by its own variable being set, so a failure partway
+      // through setup cleans up only what actually exists instead of
+      // throwing a second, masking error on a row that was never created.
+      let level: { id: string } | undefined;
+      let schedule: { id: string } | undefined;
       try {
+        level = await prisma.classLevel.create({ data: { schoolId: sunriseId, name: "Ledger Money Scratch Level", rank: 901 } });
+        schedule = await prisma.feeSchedule.create({
+          data: { schoolId: sunriseId, termId: firstTermId, classLevelId: level.id, residency: "DAY" },
+        });
+
         // 25 charges at the per-item ceiling: comfortably past Int32's
         // 2,147,483,647 while every individual row stays within it.
         const items = await Promise.all(
           Array.from({ length: 25 }, (_, index) =>
             prisma.feeScheduleItem.create({
-              data: { schoolId: sunriseId, scheduleId: schedule.id, name: `Big ${index}`, amountKobo: 1_000_000_00, position: index },
+              data: { schoolId: sunriseId, scheduleId: schedule!.id, name: `Big ${index}`, amountKobo: 1_000_000_00, position: index },
             }),
           ),
         );
@@ -279,9 +294,13 @@ describe("GET /fees/students/:id/ledger (e2e) — SPEC_V0.10.md §4/§5/§8", ()
         // Delete order: ledger entries first (unblocks the scheduleItem
         // FK), then items, then the schedule, then the scratch level.
         await deleteLedgerEntriesForStudents(prisma, [scratchStudentId]);
-        await prisma.feeScheduleItem.deleteMany({ where: { scheduleId: schedule.id } });
-        await prisma.feeSchedule.delete({ where: { id: schedule.id } });
-        await prisma.classLevel.delete({ where: { id: level.id } });
+        if (schedule) {
+          await prisma.feeScheduleItem.deleteMany({ where: { scheduleId: schedule.id } });
+          await prisma.feeSchedule.delete({ where: { id: schedule.id } });
+        }
+        if (level) {
+          await prisma.classLevel.delete({ where: { id: level.id } });
+        }
       }
     });
   });

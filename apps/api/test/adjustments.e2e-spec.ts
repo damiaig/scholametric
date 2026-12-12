@@ -111,33 +111,40 @@ describe("POST /fees/students/:id/adjustments (e2e) — SPEC_V0.10.md §4/§5", 
   });
 
   afterAll(async () => {
-    // Delete order: ledger entries first (unblocks the scheduleItem and
-    // student FKs), then enrollments/students, then items, schedules,
-    // the scratch class level, then the real-level arm.
-    await deleteLedgerEntriesForStudents(prisma, [scratchStudentId]);
-    await prisma.studentEnrollment.deleteMany({ where: { studentId: scratchStudentId } });
-    await prisma.student.delete({ where: { id: scratchStudentId } });
-    // Scoped to scratchLevelId, never jss3LevelId — this must never sweep
-    // up (or hide a collision with) anything under the real JSS 3 level.
-    const schedules = await prisma.feeSchedule.findMany({ where: { schoolId: sunriseId, classLevelId: scratchLevelId } });
-    await prisma.feeScheduleItem.deleteMany({ where: { scheduleId: { in: schedules.map((s) => s.id) } } });
-    await prisma.feeSchedule.deleteMany({ where: { id: { in: schedules.map((s) => s.id) } } });
-    await prisma.classLevel.delete({ where: { id: scratchLevelId } });
-    await prisma.classArm.deleteMany({ where: { schoolId: sunriseId, classLevelId: jss3LevelId, name: "Adj Scratch" } });
+    // review round 5 — cleanup and the leak assertion below now run
+    // inside try, with app.close() in finally: a thrown leak error
+    // (deliberately, by design, when a prior round's bug recurs) must
+    // never also leave the Nest app/DB pool connection open behind it.
+    try {
+      // Delete order: ledger entries first (unblocks the scheduleItem and
+      // student FKs), then enrollments/students, then items, schedules,
+      // the scratch class level, then the real-level arm.
+      await deleteLedgerEntriesForStudents(prisma, [scratchStudentId]);
+      await prisma.studentEnrollment.deleteMany({ where: { studentId: scratchStudentId } });
+      await prisma.student.delete({ where: { id: scratchStudentId } });
+      // Scoped to scratchLevelId, never jss3LevelId — this must never
+      // sweep up (or hide a collision with) anything under the real JSS
+      // 3 level.
+      const schedules = await prisma.feeSchedule.findMany({ where: { schoolId: sunriseId, classLevelId: scratchLevelId } });
+      await prisma.feeScheduleItem.deleteMany({ where: { scheduleId: { in: schedules.map((s) => s.id) } } });
+      await prisma.feeSchedule.deleteMany({ where: { id: { in: schedules.map((s) => s.id) } } });
+      await prisma.classLevel.delete({ where: { id: scratchLevelId } });
+      await prisma.classArm.deleteMany({ where: { schoolId: sunriseId, classLevelId: jss3LevelId, name: "Adj Scratch" } });
 
-    // v0.10 step 2 review round 4 PROVE (2026-12-11) — per-file leak
-    // assertion: this file's own schedule now lives entirely on
-    // scratchLevelId (just deleted above), so nothing here should ever
-    // touch the real JSS 3 level. See also test/global-teardown.ts for
-    // the whole-suite backstop.
-    const leaked = await prisma.feeSchedule.findMany({ where: { schoolId: sunriseId, classLevelId: jss3LevelId } });
-    if (leaked.length > 0) {
-      throw new Error(
-        `adjustments.e2e-spec.ts leaked fee_schedule row(s) under the real JSS 3 class level: ${leaked.map((s) => `${s.id} (term ${s.termId}, residency ${s.residency})`).join(", ")}`,
-      );
+      // v0.10 step 2 review round 4 PROVE (2026-12-11) — per-file leak
+      // assertion: this file's own schedule now lives entirely on
+      // scratchLevelId (just deleted above), so nothing here should ever
+      // touch the real JSS 3 level. See also test/global-teardown.ts for
+      // the whole-suite backstop.
+      const leaked = await prisma.feeSchedule.findMany({ where: { schoolId: sunriseId, classLevelId: jss3LevelId } });
+      if (leaked.length > 0) {
+        throw new Error(
+          `adjustments.e2e-spec.ts leaked fee_schedule row(s) under the real JSS 3 class level: ${leaked.map((s) => `${s.id} (term ${s.termId}, residency ${s.residency})`).join(", ")}`,
+        );
+      }
+    } finally {
+      await app.close();
     }
-
-    await app.close();
   });
 
   it("SCHOOL_ADMIN records a discount within the cap", async () => {
