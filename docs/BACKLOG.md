@@ -12,6 +12,15 @@ login, nowhere near the 15m TTL) nor a deleted/disabled user explain a 401 here,
 Root cause not found; this is logged as unexplained rather than attributed to a guess. The sweep
 was not loosened.
 
+**Checked and ruled out: not the v0.9.1 hang/suspend class.** That run's own FAIL line for this
+file carries no parenthetical duration at all (Jest only prints one above its 5s slow-test
+threshold — compare the same run's `portal-accounts.e2e-spec.ts (5067.014 s)`/
+`teacher-visibility.e2e-spec.ts (2184.753 s)` lines), and the file's own isolated runs complete
+in ~1.3s for all 33 tests. The run's overall `Time:` summary (144.902s) was also sane, ruling out
+a suspend affecting the whole process around that point. Whatever caused this one 401, it
+happened fast — this is a distinct, still-unexplained flake, not a second instance of the
+documented hang.
+
 ## 2026-12-08 — four tests flaked under full-suite load during v0.10 step 2 PROVE; pass in isolation
 Observed during the v0.10 step 2 review-round-3 PROVE (full backend e2e run, `--runInBand`):
 `auth.e2e-spec.ts`, `schools-crud.e2e-spec.ts`, `teacher-absences.e2e-spec.ts`, and
