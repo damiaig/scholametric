@@ -95,6 +95,21 @@ describe("POST /fees/charges/generate (e2e) — SPEC_V0.10.md §5/§6", () => {
   });
 
   afterAll(async () => {
+    // v0.10 step 2 review round 4 PROVE (2026-12-11) — per-file leak
+    // assertion: every describe above that uses the real jss3LevelId
+    // (via createScratchSchedule/cleanupFixture) has its own guaranteed
+    // afterAll cleanup, and the "genuinely unexpected per-student error"
+    // fixture now uses its own scratch level entirely — so by the time
+    // this outer afterAll runs (after every nested describe's own), zero
+    // fee_schedule rows should remain under the real JSS 3 level. See
+    // also test/global-teardown.ts for the whole-suite backstop.
+    const leaked = await prisma.feeSchedule.findMany({ where: { schoolId: sunriseId, classLevelId: jss3LevelId } });
+    if (leaked.length > 0) {
+      throw new Error(
+        `charges-generation.e2e-spec.ts leaked fee_schedule row(s) under the real JSS 3 class level: ${leaked.map((s) => `${s.id} (term ${s.termId}, residency ${s.residency})`).join(", ")}`,
+      );
+    }
+
     await app.close();
   });
 
@@ -561,17 +576,34 @@ describe("POST /fees/charges/generate (e2e) — SPEC_V0.10.md §5/§6", () => {
   // FeesService's catch logs it and buckets it as "failed" rather than
   // rethrowing and aborting dayStudent's own charge in the same call.
   describe("a genuinely unexpected per-student error during batch generation does not abort the rest of the batch", () => {
+    let scratchLevelId: string;
     let armId: string;
     let dayStudent: { id: string };
     let boardingStudent: { id: string };
 
+    // v0.10 step 2 review round 4 PROVE (2026-12-11) — this fixture calls
+    // POST /fees/charges/generate, which resolves a schedule via
+    // enrollment.classArm.classLevelId — so, unlike every OTHER fixture
+    // touched this round, its class ARM must also live on the scratch
+    // level, not just its schedules. Does not reuse the shared
+    // createScratchArm/createScratchSchedule/cleanupFixture helpers
+    // above, since those hardcode the real jss3LevelId.
     beforeAll(async () => {
-      const arm = await createScratchArm("Gen Partial Failure");
+      const level = await prisma.classLevel.create({ data: { schoolId: sunriseId, name: "Gen Partial Failure Scratch Level", rank: 904 } });
+      scratchLevelId = level.id;
+
+      const arm = await prisma.classArm.create({ data: { schoolId: sunriseId, classLevelId: scratchLevelId, name: "Gen Partial Failure" } });
       armId = arm.id;
-      await createScratchSchedule(armId, "DAY", [{ name: "Tuition", amountKobo: 3_000_00 }]);
+
+      const daySchedule = await prisma.feeSchedule.create({
+        data: { schoolId: sunriseId, termId: sunriseTermId, classLevelId: scratchLevelId, residency: "DAY" },
+      });
+      await prisma.feeScheduleItem.create({
+        data: { schoolId: sunriseId, scheduleId: daySchedule.id, name: "Tuition", amountKobo: 3_000_00, position: 0 },
+      });
 
       const corruptSchedule = await prisma.feeSchedule.create({
-        data: { schoolId: sunriseId, termId: sunriseTermId, classLevelId: jss3LevelId, residency: "BOARDING" },
+        data: { schoolId: sunriseId, termId: sunriseTermId, classLevelId: scratchLevelId, residency: "BOARDING" },
       });
       await prisma.feeScheduleItem.create({
         data: { schoolId: sunriseId, scheduleId: corruptSchedule.id, name: "Corrupt (zero amount)", amountKobo: 0, position: 0 },
@@ -582,7 +614,18 @@ describe("POST /fees/charges/generate (e2e) — SPEC_V0.10.md §5/§6", () => {
     });
 
     afterAll(async () => {
-      await cleanupFixture(armId, [dayStudent.id, boardingStudent.id]);
+      // Delete order: ledger entries first (unblocks the scheduleItem and
+      // student FKs), then enrollments/students, items, schedules, the
+      // arm, and finally the scratch class level itself.
+      const studentIds = [dayStudent.id, boardingStudent.id];
+      await deleteLedgerEntriesForStudents(prisma, studentIds);
+      await prisma.studentEnrollment.deleteMany({ where: { studentId: { in: studentIds } } });
+      await prisma.student.deleteMany({ where: { id: { in: studentIds } } });
+      const schedules = await prisma.feeSchedule.findMany({ where: { schoolId: sunriseId, classLevelId: scratchLevelId } });
+      await prisma.feeScheduleItem.deleteMany({ where: { scheduleId: { in: schedules.map((s) => s.id) } } });
+      await prisma.feeSchedule.deleteMany({ where: { id: { in: schedules.map((s) => s.id) } } });
+      await prisma.classArm.delete({ where: { id: armId } });
+      await prisma.classLevel.delete({ where: { id: scratchLevelId } });
     });
 
     it("buckets the broken student as failed, charges the healthy one, and the call never 500s", async () => {

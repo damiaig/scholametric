@@ -71,6 +71,22 @@ describe("GET /fees/students/:id/ledger (e2e) — SPEC_V0.10.md §4/§5/§8", ()
     await prisma.studentEnrollment.deleteMany({ where: { studentId: scratchStudentId } });
     await prisma.student.delete({ where: { id: scratchStudentId } });
     await prisma.classArm.deleteMany({ where: { schoolId: sunriseId, classLevelId: jss3LevelId, name: "Ledger Scratch" } });
+
+    // v0.10 step 2 review round 4 PROVE (2026-12-11) — per-file leak
+    // assertion: every fixture above now keys its own schedules off a
+    // scratch class level it creates and deletes itself, so by the time
+    // every nested describe's own afterAll has run (which happens before
+    // this outer one, per Jest's hook ordering), NOTHING in this file
+    // should ever leave a fee_schedule under the real jss3LevelId. This
+    // is the regression guard for that invariant — see also
+    // test/global-teardown.ts for the whole-suite backstop.
+    const leaked = await prisma.feeSchedule.findMany({ where: { schoolId: sunriseId, classLevelId: jss3LevelId } });
+    if (leaked.length > 0) {
+      throw new Error(
+        `ledger-read.e2e-spec.ts leaked fee_schedule row(s) under the real JSS 3 class level: ${leaked.map((s) => `${s.id} (term ${s.termId}, residency ${s.residency})`).join(", ")}`,
+      );
+    }
+
     await app.close();
   });
 
@@ -127,18 +143,34 @@ describe("GET /fees/students/:id/ledger (e2e) — SPEC_V0.10.md §4/§5/§8", ()
   });
 
   describe("balance and FIFO breakdown — multi-term, with a refund and reversals", () => {
+    let scratchLevelId: string;
+    let scheduleId: string;
+    let schedule2Id: string;
+
     beforeAll(async () => {
-      // JSS 3 scratch schedule items so CHARGE's required scheduleItemId
-      // (the raw CHECK constraint) is satisfiable.
+      // v0.10 step 2 review round 4 PROVE (2026-12-11) — this fixture used
+      // to key its schedules off the REAL shared jss3LevelId with no
+      // cleanup at all, leaking two BOARDING schedules under Sunrise's
+      // real JSS 3 forever (every run). A dedicated scratch class level,
+      // created and torn down by this describe alone, makes that
+      // structurally impossible rather than relying on remembering to
+      // delete it.
+      const level = await prisma.classLevel.create({ data: { schoolId: sunriseId, name: "Ledger FIFO Scratch Level", rank: 900 } });
+      scratchLevelId = level.id;
+
+      // Scratch schedule items so CHARGE's required scheduleItemId (the
+      // raw CHECK constraint) is satisfiable.
       const schedule = await prisma.feeSchedule.create({
-        data: { schoolId: sunriseId, termId: firstTermId, classLevelId: jss3LevelId, residency: "BOARDING" },
+        data: { schoolId: sunriseId, termId: firstTermId, classLevelId: scratchLevelId, residency: "BOARDING" },
       });
+      scheduleId = schedule.id;
       const item1 = await prisma.feeScheduleItem.create({
         data: { schoolId: sunriseId, scheduleId: schedule.id, name: "T1 item", amountKobo: 8_000_00, position: 0 },
       });
       const schedule2 = await prisma.feeSchedule.create({
-        data: { schoolId: sunriseId, termId: secondTermId, classLevelId: jss3LevelId, residency: "BOARDING" },
+        data: { schoolId: sunriseId, termId: secondTermId, classLevelId: scratchLevelId, residency: "BOARDING" },
       });
+      schedule2Id = schedule2.id;
       const item2 = await prisma.feeScheduleItem.create({
         data: { schoolId: sunriseId, scheduleId: schedule2.id, name: "T2 item", amountKobo: 9_000_00, position: 0 },
       });
@@ -153,6 +185,17 @@ describe("GET /fees/students/:id/ledger (e2e) — SPEC_V0.10.md §4/§5/§8", ()
       // A 500 refund, then reversed — net refund is 0.
       const refund = await seedEntry({ type: "REFUND", amountKobo: 500_00 });
       await seedEntry({ type: "REVERSAL", amountKobo: 500_00, reversesEntryId: refund.id, reason: "Reversed for test" });
+    });
+
+    afterAll(async () => {
+      // Delete order (RESTRICT FKs + the append-only ledger): ledger
+      // entries first via the test-only bypass (unblocks the scheduleItem
+      // FK, LedgerEntry.scheduleItem is onDelete: Restrict) — then items,
+      // then schedules, then the scratch class level itself.
+      await deleteLedgerEntriesForStudents(prisma, [scratchStudentId]);
+      await prisma.feeScheduleItem.deleteMany({ where: { scheduleId: { in: [scheduleId, schedule2Id] } } });
+      await prisma.feeSchedule.deleteMany({ where: { id: { in: [scheduleId, schedule2Id] } } });
+      await prisma.classLevel.delete({ where: { id: scratchLevelId } });
     });
 
     it("computes the exact balance and per-term FIFO breakdown via the live DB aggregate", async () => {
@@ -189,45 +232,57 @@ describe("GET /fees/students/:id/ledger (e2e) — SPEC_V0.10.md §4/§5/§8", ()
 
   describe("money correctness — a school-wide aggregate above 2^31 kobo", () => {
     it("the live GET /ledger balance stays exact past a 32-bit integer total (kobo)", async () => {
-      // 25 charges at the per-item ceiling: comfortably past Int32's
-      // 2,147,483,647 while every individual row stays within it.
+      // v0.10 step 2 review round 4 PROVE (2026-12-11) — a dedicated
+      // scratch class level, same reasoning as "balance and FIFO
+      // breakdown" above, and the cleanup now lives in `finally` so it
+      // runs even if an assertion below throws — the previous inline,
+      // unguarded cleanup after these same assertions is exactly the
+      // pattern that let a different fixture leak into a later test file.
+      const level = await prisma.classLevel.create({ data: { schoolId: sunriseId, name: "Ledger Money Scratch Level", rank: 901 } });
       const schedule = await prisma.feeSchedule.create({
-        data: { schoolId: sunriseId, termId: firstTermId, classLevelId: jss3LevelId, residency: "DAY" },
+        data: { schoolId: sunriseId, termId: firstTermId, classLevelId: level.id, residency: "DAY" },
       });
-      const items = await Promise.all(
-        Array.from({ length: 25 }, (_, index) =>
-          prisma.feeScheduleItem.create({
-            data: { schoolId: sunriseId, scheduleId: schedule.id, name: `Big ${index}`, amountKobo: 1_000_000_00, position: index },
-          }),
-        ),
-      );
-      await prisma.ledgerEntry.createMany({
-        data: items.map((item) => ({
-          schoolId: sunriseId,
-          studentId: scratchStudentId,
-          termId: firstTermId,
-          type: "CHARGE" as const,
-          amountKobo: 1_000_000_00,
-          scheduleItemId: item.id,
-          entryDate: new Date("2026-01-01"),
-          recordedByUserId: sunriseAdminUserId,
-        })),
-      });
+      try {
+        // 25 charges at the per-item ceiling: comfortably past Int32's
+        // 2,147,483,647 while every individual row stays within it.
+        const items = await Promise.all(
+          Array.from({ length: 25 }, (_, index) =>
+            prisma.feeScheduleItem.create({
+              data: { schoolId: sunriseId, scheduleId: schedule.id, name: `Big ${index}`, amountKobo: 1_000_000_00, position: index },
+            }),
+          ),
+        );
+        await prisma.ledgerEntry.createMany({
+          data: items.map((item) => ({
+            schoolId: sunriseId,
+            studentId: scratchStudentId,
+            termId: firstTermId,
+            type: "CHARGE" as const,
+            amountKobo: 1_000_000_00,
+            scheduleItemId: item.id,
+            entryDate: new Date("2026-01-01"),
+            recordedByUserId: sunriseAdminUserId,
+          })),
+        });
 
-      const expectedTotal = 25 * 1_000_000_00;
-      expect(expectedTotal).toBeGreaterThan(2 ** 31);
+        const expectedTotal = 25 * 1_000_000_00;
+        expect(expectedTotal).toBeGreaterThan(2 ** 31);
 
-      const response = await request(app.getHttpServer())
-        .get(`/api/v1/fees/students/${scratchStudentId}/ledger`)
-        .set(auth(sunriseAdminToken));
-      expect(response.status).toBe(200);
-      // Includes the earlier describe block's seeded entries too — assert
-      // the total is AT LEAST this big charge batch, past the int32 ceiling.
-      expect(response.body.balance.balanceKobo).toBeGreaterThanOrEqual(expectedTotal);
-
-      await deleteLedgerEntriesForStudents(prisma, [scratchStudentId]);
-      await prisma.feeScheduleItem.deleteMany({ where: { scheduleId: schedule.id } });
-      await prisma.feeSchedule.delete({ where: { id: schedule.id } });
+        const response = await request(app.getHttpServer())
+          .get(`/api/v1/fees/students/${scratchStudentId}/ledger`)
+          .set(auth(sunriseAdminToken));
+        expect(response.status).toBe(200);
+        // Includes the earlier describe block's seeded entries too — assert
+        // the total is AT LEAST this big charge batch, past the int32 ceiling.
+        expect(response.body.balance.balanceKobo).toBeGreaterThanOrEqual(expectedTotal);
+      } finally {
+        // Delete order: ledger entries first (unblocks the scheduleItem
+        // FK), then items, then the schedule, then the scratch level.
+        await deleteLedgerEntriesForStudents(prisma, [scratchStudentId]);
+        await prisma.feeScheduleItem.deleteMany({ where: { scheduleId: schedule.id } });
+        await prisma.feeSchedule.delete({ where: { id: schedule.id } });
+        await prisma.classLevel.delete({ where: { id: level.id } });
+      }
     });
   });
 
@@ -301,6 +356,8 @@ describe("GET /fees/students/:id/ledger (e2e) — SPEC_V0.10.md §4/§5/§8", ()
   describe("reversal validation trigger and extended CHECK — review round 4", () => {
     let secondStudentId: string;
     let roundFourScheduleItemId: string;
+    let roundFourScheduleId: string;
+    let roundFourLevelId: string;
 
     beforeAll(async () => {
       const arm = await prisma.classArm.findFirstOrThrow({
@@ -324,9 +381,19 @@ describe("GET /fees/students/:id/ledger (e2e) — SPEC_V0.10.md §4/§5/§8", ()
         data: { schoolId: sunriseId, studentId: secondStudentId, classArmId: arm.id, sessionId: sunriseSessionId },
       });
 
+      // v0.10 step 2 review round 4 PROVE (2026-12-11) — THIS schedule,
+      // originally created directly under the real jss3LevelId with no
+      // matching cleanup below, is exactly the row that leaked into
+      // adjustments.e2e-spec.ts's beforeAll in CI (unique violation on
+      // (school, term, class_level, residency)). A dedicated scratch
+      // class level, created and deleted by this describe alone, fixes
+      // it structurally rather than by remembering to add a delete call.
+      const level = await prisma.classLevel.create({ data: { schoolId: sunriseId, name: "Ledger Round4 Scratch Level", rank: 902 } });
+      roundFourLevelId = level.id;
       const schedule = await prisma.feeSchedule.create({
-        data: { schoolId: sunriseId, termId: firstTermId, classLevelId: jss3LevelId, residency: "DAY" },
+        data: { schoolId: sunriseId, termId: firstTermId, classLevelId: roundFourLevelId, residency: "DAY" },
       });
+      roundFourScheduleId = schedule.id;
       const item = await prisma.feeScheduleItem.create({
         data: { schoolId: sunriseId, scheduleId: schedule.id, name: "Round 4 probe item", amountKobo: 7_00, position: 0 },
       });
@@ -334,9 +401,15 @@ describe("GET /fees/students/:id/ledger (e2e) — SPEC_V0.10.md §4/§5/§8", ()
     });
 
     afterAll(async () => {
+      // Delete order: ledger entries first (unblocks the scheduleItem and
+      // student FKs), then the student/enrollment, then the item, the
+      // schedule, and finally the scratch class level itself.
       await deleteLedgerEntriesForStudents(prisma, [scratchStudentId, secondStudentId]);
       await prisma.studentEnrollment.deleteMany({ where: { studentId: secondStudentId } });
       await prisma.student.delete({ where: { id: secondStudentId } });
+      await prisma.feeScheduleItem.deleteMany({ where: { scheduleId: roundFourScheduleId } });
+      await prisma.feeSchedule.delete({ where: { id: roundFourScheduleId } });
+      await prisma.classLevel.delete({ where: { id: roundFourLevelId } });
     });
 
     async function seedForSecondStudent(input: Omit<SeedEntryInput, "termId"> & { termId?: string }) {

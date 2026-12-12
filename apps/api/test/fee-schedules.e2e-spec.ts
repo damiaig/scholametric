@@ -55,6 +55,21 @@ describe("Fee schedules + residency + hasBoarding (e2e) — SPEC_V0.10.md §4/§
     const schedules = await prisma.feeSchedule.findMany({ where: { schoolId: sunriseId, classLevelId: jss2LevelId } });
     await prisma.feeScheduleItem.deleteMany({ where: { scheduleId: { in: schedules.map((s) => s.id) } } });
     await prisma.feeSchedule.deleteMany({ where: { id: { in: schedules.map((s) => s.id) } } });
+
+    // v0.10 step 2 review round 4 PROVE (2026-12-11) — per-file leak
+    // assertion: nothing in this file should ever create a fee_schedule
+    // under the real JSS 3 class level ("404s an item id..." above and
+    // "DTO bounds and cross-item validation" below both now use their own
+    // scratch levels / clean up every test via afterEach). See also
+    // test/global-teardown.ts for the whole-suite backstop.
+    const realJss3LevelId = (await prisma.classLevel.findFirstOrThrow({ where: { schoolId: sunriseId, name: "JSS 3" } })).id;
+    const leaked = await prisma.feeSchedule.findMany({ where: { schoolId: sunriseId, classLevelId: realJss3LevelId } });
+    if (leaked.length > 0) {
+      throw new Error(
+        `fee-schedules.e2e-spec.ts leaked fee_schedule row(s) under the real JSS 3 class level: ${leaked.map((s) => `${s.id} (term ${s.termId}, residency ${s.residency})`).join(", ")}`,
+      );
+    }
+
     await app.close();
   });
 
@@ -197,22 +212,34 @@ describe("Fee schedules + residency + hasBoarding (e2e) — SPEC_V0.10.md §4/§
       // Built directly via Prisma (not the API) so this test owns both
       // schedules explicitly, rather than depending on what earlier tests
       // in this file happened to leave behind.
-      const jss3LevelId = (await prisma.classLevel.findFirstOrThrow({ where: { schoolId: sunriseId, name: "JSS 3" } })).id;
+      //
+      // v0.10 step 2 review round 4 PROVE (2026-12-11) — a dedicated
+      // scratch class level, not the real JSS 3 (that's what leaked a row
+      // into adjustments.e2e-spec.ts's beforeAll in CI — a DIFFERENT
+      // fixture used the real level the same way this one used to), and
+      // cleanup now lives in `finally` so it runs even if the assertion
+      // below throws.
+      const scratchLevel = await prisma.classLevel.create({ data: { schoolId: sunriseId, name: "Other Schedule Scratch Level", rank: 900 } });
       const otherSchedule = await prisma.feeSchedule.create({
-        data: { schoolId: sunriseId, termId: sunriseTermId, classLevelId: jss3LevelId, residency: "DAY" },
+        data: { schoolId: sunriseId, termId: sunriseTermId, classLevelId: scratchLevel.id, residency: "DAY" },
       });
       const otherItem = await prisma.feeScheduleItem.create({
         data: { schoolId: sunriseId, scheduleId: otherSchedule.id, name: "Belongs elsewhere", amountKobo: 1000, position: 0 },
       });
 
-      const response = await request(app.getHttpServer())
-        .patch(`/api/v1/fees/schedules/${daySchedule.id}`)
-        .set(auth(sunriseAdminToken))
-        .send({ items: [{ id: otherItem.id, name: "Wrong schedule", amountKobo: 1000 }] });
-      expect(response.status).toBe(404);
-
-      await prisma.feeScheduleItem.deleteMany({ where: { scheduleId: otherSchedule.id } });
-      await prisma.feeSchedule.delete({ where: { id: otherSchedule.id } });
+      try {
+        const response = await request(app.getHttpServer())
+          .patch(`/api/v1/fees/schedules/${daySchedule.id}`)
+          .set(auth(sunriseAdminToken))
+          .send({ items: [{ id: otherItem.id, name: "Wrong schedule", amountKobo: 1000 }] });
+        expect(response.status).toBe(404);
+      } finally {
+        // Delete order: items, then the schedule, then the scratch level
+        // (no ledger entries ever reference this fixture's item).
+        await prisma.feeScheduleItem.deleteMany({ where: { scheduleId: otherSchedule.id } });
+        await prisma.feeSchedule.delete({ where: { id: otherSchedule.id } });
+        await prisma.classLevel.delete({ where: { id: scratchLevel.id } });
+      }
     });
   });
 

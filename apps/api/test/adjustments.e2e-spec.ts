@@ -23,6 +23,7 @@ describe("POST /fees/students/:id/adjustments (e2e) — SPEC_V0.10.md §4/§5", 
   let sunriseId: string;
   let sunriseTermId: string;
   let jss3LevelId: string;
+  let scratchLevelId: string;
   let sunriseAdminUserId: string;
   let scratchStudentId: string;
   let admissionCounter = 8300;
@@ -44,6 +45,20 @@ describe("POST /fees/students/:id/adjustments (e2e) — SPEC_V0.10.md §4/§5", 
     sunriseTermId = (await prisma.term.findFirstOrThrow({ where: { sessionId: sunriseSession.id, name: "FIRST" } })).id;
     jss3LevelId = (await prisma.classLevel.findFirstOrThrow({ where: { schoolId: sunriseId, name: "JSS 3" } })).id;
     sunriseAdminUserId = (await prisma.user.findFirstOrThrow({ where: { schoolId: sunriseId, email: "admin@sunrise.test" } })).id;
+
+    // v0.10 step 2 review round 4 PROVE (2026-12-11) — this file's own
+    // schedule, previously created directly under the real jss3LevelId
+    // with cleanup scoped to the same real level, is what this
+    // beforeAll's own prisma.feeSchedule.create() below collided with
+    // in CI (a DIFFERENT fixture had leaked a row into that exact
+    // (school, term, class_level, residency) slot). A dedicated scratch
+    // class level for the schedule removes this file's dependency on the
+    // real JSS 3 level ever being clean. The class arm below stays on the
+    // real jss3LevelId — this file never calls generate-charges, so
+    // nothing resolves a schedule through the arm's own classLevelId; the
+    // uniqueness collision risk lives entirely on the schedule.
+    const scratchLevel = await prisma.classLevel.create({ data: { schoolId: sunriseId, name: "Adjustments Scratch Level", rank: 903 } });
+    scratchLevelId = scratchLevel.id;
 
     const arm = await prisma.classArm.create({ data: { schoolId: sunriseId, classLevelId: jss3LevelId, name: "Adj Scratch" } });
     admissionCounter += 1;
@@ -78,7 +93,7 @@ describe("POST /fees/students/:id/adjustments (e2e) — SPEC_V0.10.md §4/§5", 
               schoolId: sunriseId,
               scheduleId: (
                 await prisma.feeSchedule.create({
-                  data: { schoolId: sunriseId, termId: sunriseTermId, classLevelId: jss3LevelId, residency: "DAY" },
+                  data: { schoolId: sunriseId, termId: sunriseTermId, classLevelId: scratchLevelId, residency: "DAY" },
                 })
               ).id,
               name: "Tuition",
@@ -96,13 +111,32 @@ describe("POST /fees/students/:id/adjustments (e2e) — SPEC_V0.10.md §4/§5", 
   });
 
   afterAll(async () => {
+    // Delete order: ledger entries first (unblocks the scheduleItem and
+    // student FKs), then enrollments/students, then items, schedules,
+    // the scratch class level, then the real-level arm.
     await deleteLedgerEntriesForStudents(prisma, [scratchStudentId]);
-    const schedules = await prisma.feeSchedule.findMany({ where: { schoolId: sunriseId, classLevelId: jss3LevelId } });
-    await prisma.feeScheduleItem.deleteMany({ where: { scheduleId: { in: schedules.map((s) => s.id) } } });
-    await prisma.feeSchedule.deleteMany({ where: { id: { in: schedules.map((s) => s.id) } } });
     await prisma.studentEnrollment.deleteMany({ where: { studentId: scratchStudentId } });
     await prisma.student.delete({ where: { id: scratchStudentId } });
+    // Scoped to scratchLevelId, never jss3LevelId — this must never sweep
+    // up (or hide a collision with) anything under the real JSS 3 level.
+    const schedules = await prisma.feeSchedule.findMany({ where: { schoolId: sunriseId, classLevelId: scratchLevelId } });
+    await prisma.feeScheduleItem.deleteMany({ where: { scheduleId: { in: schedules.map((s) => s.id) } } });
+    await prisma.feeSchedule.deleteMany({ where: { id: { in: schedules.map((s) => s.id) } } });
+    await prisma.classLevel.delete({ where: { id: scratchLevelId } });
     await prisma.classArm.deleteMany({ where: { schoolId: sunriseId, classLevelId: jss3LevelId, name: "Adj Scratch" } });
+
+    // v0.10 step 2 review round 4 PROVE (2026-12-11) — per-file leak
+    // assertion: this file's own schedule now lives entirely on
+    // scratchLevelId (just deleted above), so nothing here should ever
+    // touch the real JSS 3 level. See also test/global-teardown.ts for
+    // the whole-suite backstop.
+    const leaked = await prisma.feeSchedule.findMany({ where: { schoolId: sunriseId, classLevelId: jss3LevelId } });
+    if (leaked.length > 0) {
+      throw new Error(
+        `adjustments.e2e-spec.ts leaked fee_schedule row(s) under the real JSS 3 class level: ${leaked.map((s) => `${s.id} (term ${s.termId}, residency ${s.residency})`).join(", ")}`,
+      );
+    }
+
     await app.close();
   });
 
@@ -208,7 +242,7 @@ describe("POST /fees/students/:id/adjustments (e2e) — SPEC_V0.10.md §4/§5", 
       },
     });
     const tuitionItem = await prisma.feeScheduleItem.findFirstOrThrow({
-      where: { schoolId: sunriseId, name: "Tuition", schedule: { classLevelId: jss3LevelId, residency: "DAY", termId: sunriseTermId } },
+      where: { schoolId: sunriseId, name: "Tuition", schedule: { classLevelId: scratchLevelId, residency: "DAY", termId: sunriseTermId } },
     });
     await prisma.ledgerEntry.create({
       data: {

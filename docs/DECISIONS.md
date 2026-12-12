@@ -9478,3 +9478,30 @@ unexpected (non-lock) error and aborting the whole class-arm batch over one stud
 it logs it and buckets that student as `failed`, same as a lock timeout, so the batch still
 completes and the bug is still visible operationally rather than invisible inside a generic
 bucket.
+
+## 2026-12-11 — v0.10 step 2 review round 4: the round-3 reversal-trigger test fixture leaked a
+real-class-level `fee_schedule` row, breaking `adjustments.e2e-spec.ts` in CI only
+`ledger-read.e2e-spec.ts`'s new "reversal validation trigger" describe (round 3) created its
+schedule under the real, shared Sunrise JSS 3 `classLevelId` and never deleted it. Every local
+run passed clean regardless, because nothing else happened to need that exact `(school, term,
+class_level, residency)` tuple under the file order a populated local Jest cache produces. CI's
+file sequencer uses the SAME default (cache-biased, slowest-first) sequencer, but a fresh CI
+checkout always starts with an empty cache, producing a different order — one where
+`adjustments.e2e-spec.ts`'s own `beforeAll` later tried to create a schedule on the exact same
+leaked tuple and hit the unique constraint, failing all 14 of its tests. Reproduced locally with
+`jest --runTestsByPath` in the CI-like order; the leaked row's own items proved it was this
+fixture, not the (unrelated, and itself long known to be intentional) `23514` zero-amount CHECK
+violation from the round-3 "corrupt schedule" test. Fixed by giving every fee-related fixture
+that touches a real, shared class level its own scratch class level, created and deleted by
+that fixture alone (class arms move to scratch only where the fixture calls
+`generate-charges`, since that's the only path that resolves a schedule through the arm's own
+`classLevelId`); two more pre-existing leaks of the same shape were found and fixed along the
+way (`ledger-read.e2e-spec.ts`'s "balance and FIFO breakdown" never had a cleanup hook at all,
+and its "money correctness" test cleaned up inline AFTER its own assertions, which never runs if
+one of them throws). Added two backstops: each fee-related file's own outer `afterAll` now
+asserts it leaves zero `fee_schedule` rows under the real class level(s) it must never touch,
+and a new `test/global-teardown.ts` (Jest `globalTeardown`) asserts the WHOLE suite ends with
+exactly the two seeded Sunrise JSS 1 rows and nothing else, anywhere — proved by temporarily
+planting a deliberate leak (confirmed it fails the run, exit code 1, before reverting). See
+CLAUDE.md §7 items 9-10 for the standing fixture rule and the fresh-jest-cache PROVE step this
+incident added to the DoD.
