@@ -116,6 +116,15 @@ Violating tenancy is a data breach, not a bug. Treat it accordingly.
 - Migrations: Prisma Migrate only. Never edit an applied migration. Every
   migration must be runnable on a non-empty database (additive by default;
   destructive changes require an explicit note in `docs/DECISIONS.md`).
+  Any migration containing hand-maintained raw SQL outside schema.prisma's
+  DSL (a partial/filtered index, a trigger, a CHECK constraint — e.g. the
+  trigram indexes on `students`, `ledger_entries`' append-only trigger)
+  must be generated with `prisma migrate dev --create-only` and have its
+  SQL reviewed before applying, never applied unreviewed. `migrate dev`
+  without `--create-only` applies the generated SQL immediately, including
+  its own recurring false-positive `DROP INDEX`/`DROP CONSTRAINT`
+  proposals for anything it doesn't track — see `docs/DECISIONS.md` for
+  the running list of migrations that have hit this.
 - Passwords: bcrypt (cost 12). Refresh tokens stored hashed, rotated on use.
 - Log with Nest's Logger; include `requestId` and `schoolId` in log context
   via an interceptor. Never log passwords, tokens, or full request bodies.
@@ -159,6 +168,38 @@ A task is done only when ALL of the following are true:
 6. `docs/API.md` updated for any endpoint change.
 7. Anything surprising or decided along the way is appended to
    `docs/DECISIONS.md` (date, decision, reason — 3 lines max each).
+8. Every lock or concurrency test (anything asserting that two concurrent
+   requests can't both win, or that a race is prevented) is
+   mutation-checked when it is written: temporarily remove the lock,
+   confirm the test fails, restore the lock, confirm it passes again.
+   A concurrency test that passes whether or not the lock exists proves
+   nothing — v0.10 step 2's PROVE found exactly this (the boarding
+   concurrency test had been a false positive since Step 1, because its
+   own fixture reset left an unrelated 409 guaranteed regardless of the
+   lock; see `docs/DECISIONS.md`, 2026-12-07). The check itself is not
+   committed (no `setTimeout` widening, no stray `console.log`), only its
+   result — do the mutation, observe, revert via `git diff`/`git checkout`
+   before amending.
+9. Any e2e fixture that writes a row under a uniqueness constraint shared
+   with real seed data or another file's fixture (e.g. `fee_schedules`'
+   `(school, term, class_level, residency)`) must create its own scratch,
+   disposable instance of the shared key — a scratch class level, not a
+   real one — and delete it in a guaranteed hook (`afterAll`/`afterEach`,
+   or `try`/`finally` for a single-test fixture), never inline after an
+   assertion that can throw. v0.10 step 2 review round 4's PROVE found a
+   fixture that created a fee_schedule under the real JSS 3 class level
+   with no cleanup at all, which leaked silently into every local run
+   (nothing else needed that exact tuple) and only collided with another
+   file in CI, because Jest's default file sequencer is biased by cached
+   per-file timing that a fresh CI checkout never has — see item 10 and
+   `docs/DECISIONS.md`, 2026-12-11.
+10. Before signing off on any change to a shared e2e fixture (a scratch
+    class/term/level/arm reused across files), run the full backend e2e
+    suite at least once with `--cacheDirectory=$(mktemp -d)` — Jest's
+    default sequencer orders files by cached timing when a cache exists,
+    which can hide a fixture leak for every local run while CI's always-
+    empty cache hits a different order and exposes it, exactly as
+    happened in the incident above.
 
 CI runs on GitHub Actions for every push.
 

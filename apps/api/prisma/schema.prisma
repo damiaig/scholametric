@@ -95,14 +95,14 @@ enum StudentResidency {
 }
 
 model School {
-  id        String       @id @default(uuid(7)) @db.Uuid
-  name      String
-  slug      String       @unique
-  type      SchoolType
-  address   String?
-  phone     String?
-  email     String?
-  status    SchoolStatus @default(ACTIVE)
+  id              String       @id @default(uuid(7)) @db.Uuid
+  name            String
+  slug            String       @unique
+  type            SchoolType
+  address         String?
+  phone           String?
+  email           String?
+  status          SchoolStatus @default(ACTIVE)
   // v0.10 (SPEC_V0.10.md §4, Step 1) — when off, boarding is structurally
   // absent from the app: no student can be set to BOARDING, no BOARDING
   // fee schedule can be created (both enforced in service code, see
@@ -110,15 +110,15 @@ model School {
   // residency column/control are hidden in the UI. Turning it off while a
   // BOARDING student still exists is refused (409) — see
   // SchoolsService.update.
-  hasBoarding    Boolean  @default(false) @map("has_boarding")
+  hasBoarding     Boolean      @default(false) @map("has_boarding")
   // Opaque StorageService keys (schools/{schoolId}/...), not URLs — same
   // convention as HomeworkAttachment/LessonAttachment. Nullable: no
   // upload flow exists yet (that lands with the receipt-printing step);
   // these columns just reserve the shape.
-  logoStorageKey  String? @map("logo_storage_key")
-  stampStorageKey String? @map("stamp_storage_key")
-  createdAt DateTime     @default(now()) @map("created_at")
-  updatedAt DateTime     @updatedAt @map("updated_at")
+  logoStorageKey  String?      @map("logo_storage_key")
+  stampStorageKey String?      @map("stamp_storage_key")
+  createdAt       DateTime     @default(now()) @map("created_at")
+  updatedAt       DateTime     @updatedAt @map("updated_at")
 
   users                     User[]
   academicSessions          AcademicSession[]
@@ -160,6 +160,7 @@ model School {
   homeworkSubmissions       HomeworkSubmission[]
   feeSchedules              FeeSchedule[]
   feeScheduleItems          FeeScheduleItem[]
+  ledgerEntries             LedgerEntry[]
 
   @@map("schools")
 }
@@ -220,6 +221,7 @@ model User {
   timetableExceptionsAsReplacement TimetableException[]       @relation("TimetableExceptionReplacementTeacher")
   homeworkAuthored                 Homework[]                 @relation("HomeworkTeacher")
   lessonsAuthored                  Lesson[]                   @relation("LessonTeacher")
+  ledgerEntriesRecorded            LedgerEntry[]              @relation("LedgerEntryRecordedBy")
 
   @@unique([schoolId, email])
   @@unique([schoolId, username])
@@ -330,6 +332,7 @@ model Term {
   holidays               Holiday[]
   homework               Homework[]
   feeSchedules           FeeSchedule[]
+  ledgerEntries          LedgerEntry[]
 
   @@unique([sessionId, name])
   @@index([schoolId])
@@ -390,16 +393,16 @@ model ClassArm {
 // hand in the initial migration — Prisma's index DSL has no way to
 // specify the gin_trgm_ops operator class. See docs/DECISIONS.md.
 model Student {
-  id              String        @id @default(uuid(7)) @db.Uuid
-  schoolId        String        @map("school_id") @db.Uuid
-  admissionNumber String        @map("admission_number")
-  firstName       String        @map("first_name")
-  lastName        String        @map("last_name")
-  middleName      String?       @map("middle_name")
+  id              String           @id @default(uuid(7)) @db.Uuid
+  schoolId        String           @map("school_id") @db.Uuid
+  admissionNumber String           @map("admission_number")
+  firstName       String           @map("first_name")
+  lastName        String           @map("last_name")
+  middleName      String?          @map("middle_name")
   gender          Gender
-  dateOfBirth     DateTime      @map("date_of_birth") @db.Date
-  admittedOn      DateTime      @default(now()) @map("admitted_on") @db.Date
-  status          StudentStatus @default(ACTIVE)
+  dateOfBirth     DateTime         @map("date_of_birth") @db.Date
+  admittedOn      DateTime         @default(now()) @map("admitted_on") @db.Date
+  status          StudentStatus    @default(ACTIVE)
   // v0.10 (SPEC_V0.10.md §4, Step 1) — only set by the Admin/Proprietor
   // (StudentsController#setResidency); parents never choose it. Defaults
   // DAY for every existing row. Setting BOARDING is refused (400) while
@@ -409,13 +412,13 @@ model Student {
   // student_guardians by the v0.2 migration, but no longer written by new
   // code. Kept for now — dropping is a future migration once the new
   // tables are verified in production use.
-  guardianName    String        @map("guardian_name")
-  guardianPhone   String        @map("guardian_phone")
-  guardianEmail   String?       @map("guardian_email")
+  guardianName    String           @map("guardian_name")
+  guardianPhone   String           @map("guardian_phone")
+  guardianEmail   String?          @map("guardian_email")
   address         String?
-  deletedAt       DateTime?     @map("deleted_at")
-  createdAt       DateTime      @default(now()) @map("created_at")
-  updatedAt       DateTime      @updatedAt @map("updated_at")
+  deletedAt       DateTime?        @map("deleted_at")
+  createdAt       DateTime         @default(now()) @map("created_at")
+  updatedAt       DateTime         @updatedAt @map("updated_at")
 
   school                 School                  @relation(fields: [schoolId], references: [id])
   enrollments            StudentEnrollment[]
@@ -432,6 +435,7 @@ model Student {
   yearExamResults        YearExamResult[]
   homeworkCompletions    HomeworkCompletion[]
   homeworkSubmissions    HomeworkSubmission[]
+  ledgerEntries          LedgerEntry[]
 
   @@unique([schoolId, admissionNumber])
   @@index([schoolId])
@@ -1437,9 +1441,9 @@ model FeeSchedule {
   createdAt    DateTime         @default(now()) @map("created_at")
   updatedAt    DateTime         @updatedAt @map("updated_at")
 
-  school     School             @relation(fields: [schoolId], references: [id])
-  term       Term               @relation(fields: [termId], references: [id])
-  classLevel ClassLevel         @relation(fields: [classLevelId], references: [id])
+  school     School            @relation(fields: [schoolId], references: [id])
+  term       Term              @relation(fields: [termId], references: [id])
+  classLevel ClassLevel        @relation(fields: [classLevelId], references: [id])
   items      FeeScheduleItem[]
 
   @@unique([schoolId, termId, classLevelId, residency])
@@ -1464,19 +1468,115 @@ model FeeSchedule {
 // alone was pre-validated against the caller's tenant) instead of relying
 // on a join back to fee_schedules.
 model FeeScheduleItem {
-  id          String      @id @default(uuid(7)) @db.Uuid
-  schoolId    String      @map("school_id") @db.Uuid
-  scheduleId  String      @map("schedule_id") @db.Uuid
-  name        String
-  amountKobo  Int         @map("amount_kobo")
-  position    Int
-  createdAt   DateTime    @default(now()) @map("created_at")
-  updatedAt   DateTime    @updatedAt @map("updated_at")
+  id         String   @id @default(uuid(7)) @db.Uuid
+  schoolId   String   @map("school_id") @db.Uuid
+  scheduleId String   @map("schedule_id") @db.Uuid
+  name       String
+  amountKobo Int      @map("amount_kobo")
+  position   Int
+  createdAt  DateTime @default(now()) @map("created_at")
+  updatedAt  DateTime @updatedAt @map("updated_at")
 
-  school   School      @relation(fields: [schoolId], references: [id])
-  schedule FeeSchedule @relation(fields: [scheduleId], references: [id])
+  school        School        @relation(fields: [schoolId], references: [id])
+  schedule      FeeSchedule   @relation(fields: [scheduleId], references: [id])
+  // Step 2 (SPEC_V0.10.md §4) — onDelete: Restrict is explicit here because
+  // this FK column is OPTIONAL on LedgerEntry (only CHARGE rows set it), so
+  // Prisma's computed default for an optional relation is SetNull — which
+  // would silently erase which item a charge was for instead of blocking
+  // the delete. See FeesService.updateSchedule's catch of this violation.
+  ledgerEntries LedgerEntry[]
 
   @@index([schoolId])
   @@index([scheduleId])
   @@map("fee_schedule_items")
+}
+
+// v0.10 step 2 (SPEC_V0.10.md §3/§4) — the one ledger for every student's
+// fee history. No UPDATE, DELETE, or TRUNCATE path exists anywhere in the
+// service layer, backed by two DB triggers (raw SQL in this model's
+// migration, not expressible in this DSL) that reject all three at the
+// database level too — see docs/DECISIONS.md. PAYMENT and REFUND are
+// listed now (the full enum ships per CLAUDE.md §4's "every domain table"
+// shape existing from the start) but have no write path until Step 3,
+// which also adds their own columns (method, reference, receiptNumber,
+// refundNumber) and shape constraints — this step's CHECK constraint
+// (raw SQL) only covers CHARGE, ADJUSTMENT and REVERSAL, the three types
+// this step can actually write.
+enum LedgerEntryType {
+  CHARGE
+  ADJUSTMENT
+  PAYMENT
+  REFUND
+  REVERSAL
+}
+
+model LedgerEntry {
+  id               String          @id @default(uuid(7)) @db.Uuid
+  schoolId         String          @map("school_id") @db.Uuid
+  studentId        String          @map("student_id") @db.Uuid
+  // Nullable at the column level (a REVERSAL may leave this null and
+  // resolve it from the entry it reverses — see the balance/FIFO read
+  // path); CHARGE and ADJUSTMENT require it via the raw CHECK constraint
+  // below, not NOT NULL, since the same column serves every type.
+  termId           String?         @map("term_id") @db.Uuid
+  type             LedgerEntryType
+  // Always positive — the type fixes the sign (SPEC_V0.10.md §4). Also
+  // enforced by a raw CHECK (amount_kobo > 0), not just this comment.
+  amountKobo       Int             @map("amount_kobo")
+  description      String?
+  // CHARGE only (raw CHECK requires it there). onDelete: Restrict is
+  // explicit on the OTHER side of this relation (FeeScheduleItem, above) —
+  // see that field's own comment.
+  scheduleItemId   String?         @map("schedule_item_id") @db.Uuid
+  // REVERSAL only (raw CHECK requires it there); @unique so a payment or a
+  // refund can be reversed at most once. method/reference/receipt_number/
+  // refund_number are deliberately NOT columns yet — review round 2:
+  // Step 3 adds them together with PAYMENT/REFUND's own write path and
+  // shape constraint, not ahead of time as unused columns here.
+  reversesEntryId  String?         @unique @map("reverses_entry_id") @db.Uuid
+  // ADJUSTMENT and REVERSAL only (raw CHECK requires it there, and that
+  // it's non-blank after trimming).
+  reason           String?
+  // School-local date (schoolToday(), Africa/Lagos) — never the host/
+  // browser clock. @db.Date, not a timestamptz: a ledger date is a day,
+  // not an instant.
+  entryDate        DateTime        @map("entry_date") @db.Date
+  recordedByUserId String          @map("recorded_by_user_id") @db.Uuid
+  createdAt        DateTime        @default(now()) @map("created_at")
+  // Kept for CLAUDE.md §5's "every table has created_at, updated_at"
+  // uniformity even though no code path ever changes a row after insert —
+  // the append-only trigger blocks UPDATE at the DB level regardless, so
+  // this stays frozen at its insert value by construction, not convention.
+  updatedAt        DateTime        @updatedAt @map("updated_at")
+
+  school          School           @relation(fields: [schoolId], references: [id])
+  student         Student          @relation(fields: [studentId], references: [id])
+  // onDelete: Restrict, explicit — Prisma's optional-field default
+  // (SetNull) would otherwise null out a CHARGE/ADJUSTMENT row's term_id
+  // on a term delete, which the raw CHECK constraint below requires
+  // non-null for those types; no code path deletes a Term today, but
+  // Restrict fails cleanly instead of surfacing as a confusing CHECK
+  // violation if that ever changes.
+  term            Term?            @relation(fields: [termId], references: [id], onDelete: Restrict)
+  scheduleItem    FeeScheduleItem? @relation(fields: [scheduleItemId], references: [id], onDelete: Restrict)
+  recordedBy      User             @relation("LedgerEntryRecordedBy", fields: [recordedByUserId], references: [id])
+  // onDelete: Restrict, explicit — review round 2: Prisma's optional-field
+  // default (SetNull) would otherwise null out a REVERSAL row's own
+  // reference to the entry it reverses on a parent delete, erasing what
+  // it reverses. No code path deletes a ledger_entries row at all (this
+  // whole table is append-only), so this is a latent-correctness fix,
+  // not a currently-reachable one — same reasoning as term/scheduleItem.
+  reversesEntry   LedgerEntry?     @relation("LedgerEntryReversal", fields: [reversesEntryId], references: [id], onDelete: Restrict)
+  reversedByEntry LedgerEntry?     @relation("LedgerEntryReversal")
+
+  // The idempotency partial unique index (school_id, student_id, term_id,
+  // schedule_item_id WHERE type = 'CHARGE') and the two append-only
+  // triggers are all raw SQL in this model's migration — not expressible
+  // in this DSL, same precedent as the hand-added trigram indexes on
+  // Student. Do not let a future `prisma migrate dev` propose dropping
+  // any of them; a dedicated test asserts they all exist in the live DB
+  // (see ledger-read.e2e-spec.ts).
+  @@index([schoolId, studentId])
+  @@index([schoolId, termId])
+  @@map("ledger_entries")
 }
