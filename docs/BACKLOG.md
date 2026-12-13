@@ -2,6 +2,38 @@
 
 ## Deferred / known issues
 
+## 2026-12-12 — unexplained: bursar-negative-sweep's "GET /api/v1/teachers is 403" got a 401 once, under full-suite load only
+One of three fresh-jest-cache full-suite runs during v0.10 step 2 review round 4 PROVE got a 401
+instead of the expected 403 on this one `it.each` case; 6/6 isolated re-runs (33/33 each) and 2/3
+full-suite runs were clean. `JwtAuthGuard` is fully stateless (no DB lookup — see its own
+docstring), so neither token expiry (this is the 2nd test in the file, seconds after `beforeAll`'s
+login, nowhere near the 15m TTL) nor a deleted/disabled user explain a 401 here, and no
+`JWT_ACCESS_SECRET` mismatch was found (grepped for any non-`??=` reassignment — none exists).
+Root cause not found; this is logged as unexplained rather than attributed to a guess. The sweep
+was not loosened.
+
+**Checked and ruled out: not the v0.9.1 hang/suspend class.** That run's own FAIL line for this
+file carries no parenthetical duration at all (Jest only prints one above its 5s slow-test
+threshold — compare the same run's `portal-accounts.e2e-spec.ts (5067.014 s)`/
+`teacher-visibility.e2e-spec.ts (2184.753 s)` lines), and the file's own isolated runs complete
+in ~1.3s for all 33 tests. The run's overall `Time:` summary (144.902s) was also sane, ruling out
+a suspend affecting the whole process around that point. Whatever caused this one 401, it
+happened fast — this is a distinct, still-unexplained flake, not a second instance of the
+documented hang.
+
+## 2026-12-08 — four tests flaked under full-suite load during v0.10 step 2 PROVE; pass in isolation
+Observed during the v0.10 step 2 review-round-3 PROVE (full backend e2e run, `--runInBand`):
+`auth.e2e-spec.ts`, `schools-crud.e2e-spec.ts`, `teacher-absences.e2e-spec.ts`, and
+`grades-publish.e2e-spec.ts` each failed once under full-suite load. Only `auth.e2e-spec.ts`
+was re-run and confirmed in isolation this session — its "round-trips a refresh token value
+containing '=' and '.' correctly" test passed 19/19 standalone, consistent with the known
+pool-size/load-sensitive flake class already tracked above (classes.e2e-spec.ts,
+portal-accounts.e2e-spec.ts, docs/DECISIONS.md 2026-08-31/2026-09-01) and in the v0.9.1 entry
+above. The specific failing test names inside schools-crud/teacher-absences/grades-publish
+were not captured this session (lost in a log-piping mistake, not re-diagnosed since the full
+suite passed clean on immediate re-run) — flagged here as file-level, not test-level, pending a
+future run that captures the specific assertion.
+
 ## v0.9.1: local e2e hangs with zero DB connections at 0% CPU — needs a LIVE capture, not a v0.9 blocker
 Across the v0.9 Step 1/2b/2c flake-hunt, 4 of 6 local hard-timeout hangs showed the Node
 process sitting at 0% CPU for minutes with **zero** Postgres connections open at kill time —
@@ -34,6 +66,14 @@ this process, including its own internal timers — not a reproduction of the or
 minutes-long local flake (this one ran a full day, an obvious sleep/lid-close, not an ambiguous
 short stall), but it confirms the mechanism is real and produces exactly this shape of hang,
 making (a) the more plausible of the two suspects. Still doesn't rule out (b).
+
+**2026-12-12 — seen again**, during v0.10 step 2 review round 4's fresh-jest-cache PROVE:
+`portal-accounts.e2e-spec.ts` (reported duration `5067.014 s`) and `teacher-visibility.e2e-spec.ts`
+(`2184.753 s`) each hit the same signature in one `--cacheDirectory=$(mktemp -d)` full-suite run —
+a first test exceeding its Jest timeout, every later test in the same file cascading into
+connection errors from there. A second and third full-suite run (fresh cache each time) passed
+both files clean in well under a minute each, consistent with a one-off suspend, not a
+regression — neither file was touched by that round's changes.
 
 ## e2e test database never resets between local runs — FIXED (v0.9 Step 2a, 2026-11-19)
 `apps/api/test/global-setup.ts` only created `scholametric_test` if it didn't already exist,

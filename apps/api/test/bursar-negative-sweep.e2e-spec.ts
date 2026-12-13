@@ -61,12 +61,18 @@ describe("BURSAR negative sweep (e2e) — SPEC_V0.10.md §5", () => {
   // body sent here is deliberately minimal/garbage: @Roles is a Guard,
   // which runs before any ValidationPipe, so a 403 must win regardless of
   // whether the body would otherwise be valid.
+  //
+  // POST /fees/charges/generate is deliberately NOT here — §5's table
+  // allows Bursar to generate charges (unlike adjustments); its 200 is
+  // covered by charges-generation.e2e-spec.ts's own dedicated Bursar test.
   const WRITE_ROUTES: { method: "patch" | "post"; path: string; body: Record<string, unknown> }[] = [
     { method: "patch", path: `/api/v1/schools/${FAKE_ID}`, body: { name: "Attempted" } },
     { method: "patch", path: `/api/v1/schools/${FAKE_ID}/has-boarding`, body: { hasBoarding: false } },
     { method: "patch", path: `/api/v1/students/${FAKE_ID}/residency`, body: { residency: "DAY" } },
     { method: "post", path: "/api/v1/fees/schedules", body: {} },
     { method: "patch", path: `/api/v1/fees/schedules/${FAKE_ID}`, body: {} },
+    // v0.10 step 2 — §5's table: adjustments are Admin/Proprietor only.
+    { method: "post", path: `/api/v1/fees/students/${FAKE_ID}/adjustments`, body: {} },
   ];
 
   it.each(WRITE_ROUTES)("$method $path is 403 for a BURSAR token", async ({ method, path, body }) => {
@@ -86,11 +92,19 @@ describe("BURSAR negative sweep (e2e) — SPEC_V0.10.md §5", () => {
   // staying untested because nobody remembered to add it to a hand
   // written list above.
   //
-  // ALLOW_PREFIXES are the only paths where a 200 for BURSAR is expected:
+  // v0.10 step 1 review round 2 -> ALLOW_PREFIXES (startsWith) renamed to
+  // ALLOW_ROUTES (exact equality): a prefix silently waves through any
+  // FUTURE route sharing that prefix without a deliberate decision — e.g.
+  // adding `/api/v1/fees/students/:id/ledger` here used to be optional
+  // ("/api/v1/fees/" already covered it); now every Bursar-reachable fees
+  // route needs its own explicit line. ALLOW_ROUTES are the only paths
+  // where a 200 for BURSAR is expected:
   //   - /health, /api/v1/schools/search: @Public(), no auth/role concept
   //     applies to either (CLAUDE.md §5's named exceptions).
   //   - /api/v1/auth/me: every authenticated role reads its own identity.
-  //   - /api/v1/fees/*: this role's own module.
+  //   - /api/v1/fees/students, /api/v1/fees/schedules,
+  //     /api/v1/fees/schedules/:id, /api/v1/fees/students/:id/ledger:
+  //     this role's own module (§5's table).
   //   - /api/v1/me/teaching: a REPORTED FINDING, not something this test
   //     silently condones — MeController has no @Roles() on this one
   //     route by pre-existing, documented design ("every authenticated
@@ -98,9 +112,18 @@ describe("BURSAR negative sweep (e2e) — SPEC_V0.10.md §5", () => {
   //     empty for someone with none" — see me.controller.ts's own comment
   //     above that handler). It predates v0.10 and is unrelated to fees;
   //     flagged to the reviewer rather than fixed here, per instruction.
-  const ALLOW_PREFIXES = ["/api/v1/fees/", "/health", "/api/v1/schools/search", "/api/v1/auth/me", "/api/v1/me/teaching"];
+  const ALLOW_ROUTES = [
+    "/health",
+    "/api/v1/schools/search",
+    "/api/v1/auth/me",
+    "/api/v1/me/teaching",
+    "/api/v1/fees/students",
+    "/api/v1/fees/schedules",
+    "/api/v1/fees/schedules/:id",
+    "/api/v1/fees/students/:id/ledger",
+  ];
 
-  it("discovers every registered GET route and fails if any BURSAR-authenticated call outside the allow-list returns 200", async () => {
+  function discoverGetPaths(app: INestApplication): string[] {
     const server = app.getHttpAdapter().getInstance();
     const router = (server as unknown as { _router: { stack: unknown[] } })._router;
     const discovered: { path: string; methods: string[] }[] = [];
@@ -118,13 +141,37 @@ describe("BURSAR negative sweep (e2e) — SPEC_V0.10.md §5", () => {
       }
     }
     walk(router.stack);
+    return discovered.filter((route) => route.methods.includes("get")).map((route) => route.path);
+  }
 
-    const getPaths = discovered.filter((route) => route.methods.includes("get")).map((route) => route.path);
+  // v0.10 step 2 review item 1 — proves the equality-match claim itself,
+  // not just that it happens to produce the right answer today: the
+  // sibling route exists in the live table, differs from its prefix by
+  // more than just a trailing segment Express could ambiguously share,
+  // and ALLOW_ROUTES' exact-match semantics treats them as two entirely
+  // distinct strings.
+  it("ALLOW_ROUTES matches /api/v1/fees/students and /api/v1/fees/students/:id/ledger as two DISTINCT routes, not one by prefix accident", () => {
+    const getPaths = discoverGetPaths(app);
+    expect(getPaths).toContain("/api/v1/fees/students");
+    expect(getPaths).toContain("/api/v1/fees/students/:id/ledger");
+    expect(ALLOW_ROUTES).toContain("/api/v1/fees/students");
+    expect(ALLOW_ROUTES).toContain("/api/v1/fees/students/:id/ledger");
+    // The specific failure mode this guards against: if ALLOW_ROUTES ever
+    // reverted to prefix matching, removing the ledger entry would go
+    // unnoticed because "/api/v1/fees/students" is a PREFIX of the ledger
+    // path — equality matching is what makes that an explicit, visible
+    // line in the list above instead.
+    expect("/api/v1/fees/students/:id/ledger".startsWith("/api/v1/fees/students")).toBe(true);
+    expect(ALLOW_ROUTES.includes("/api/v1/fees/students/:id/ledger")).toBe(true);
+  });
+
+  it("discovers every registered GET route and fails if any BURSAR-authenticated call outside the allow-list returns 200", async () => {
+    const getPaths = discoverGetPaths(app);
     expect(getPaths.length).toBeGreaterThan(50); // sanity: the walk actually found the real route table, not an empty one
 
     const unexpected200s: string[] = [];
     for (const path of getPaths) {
-      if (ALLOW_PREFIXES.some((prefix) => path.startsWith(prefix))) continue;
+      if (ALLOW_ROUTES.includes(path)) continue;
       const concretePath = path.replace(/:\w+/g, FAKE_ID);
       const response = await request(app.getHttpServer()).get(concretePath).set(auth(bursarToken));
       if (response.status === 200) {
@@ -133,5 +180,37 @@ describe("BURSAR negative sweep (e2e) — SPEC_V0.10.md §5", () => {
     }
 
     expect(unexpected200s).toEqual([]);
+  });
+
+  // v0.10 step 1 review round 2 housekeeping (a) — a SECOND, narrower
+  // sweep scoped to this module alone: every GET/POST/PATCH route under
+  // /api/v1/fees/ that §5's table marks Admin/Proprietor-only must 403
+  // for Bursar. This is deliberately independent of the generic
+  // cross-module sweep above — it fails specifically if a FUTURE fees
+  // write route is accidentally given BURSAR in its own @Roles() list,
+  // which the generic sweep (GET-only, and only outside the allow-list)
+  // would not catch on its own.
+  const FEES_ADMIN_ONLY_WRITE_ROUTES: { method: "patch" | "post"; path: string }[] = [
+    { method: "post", path: "/api/v1/fees/schedules" },
+    { method: "patch", path: `/api/v1/fees/schedules/${FAKE_ID}` },
+    { method: "post", path: `/api/v1/fees/students/${FAKE_ID}/adjustments` },
+  ];
+
+  it.each(FEES_ADMIN_ONLY_WRITE_ROUTES)(
+    "fees module: $method $path is 403 for a BURSAR token (Admin/Proprietor only)",
+    async ({ method, path }) => {
+      const response = await request(app.getHttpServer())[method](path).set(auth(bursarToken)).send({});
+      expect(response.status).toBe(403);
+    },
+  );
+
+  // Bursar-reachable fees routes, confirmed positively here so the
+  // "admin-only" list above reads as a deliberate complement to this one,
+  // not an arbitrary subset.
+  const FEES_BURSAR_READABLE_ROUTES = ["/api/v1/fees/students", "/api/v1/fees/schedules"];
+
+  it.each(FEES_BURSAR_READABLE_ROUTES)("fees module: GET %s is 200 for a BURSAR token", async (path) => {
+    const response = await request(app.getHttpServer()).get(path).set(auth(bursarToken));
+    expect(response.status).toBe(200);
   });
 });

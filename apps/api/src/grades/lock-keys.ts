@@ -43,19 +43,21 @@ export function examYearLockKey(schoolId: string, sessionId: string): string {
   return `exams:year:${schoolId}:${sessionId}`;
 }
 
-// v0.10 (SPEC_V0.10.md §5) — a THIRD, distinct namespace is coming for
-// fees (ledger writes and receipt numbering, Step 3), same reasoning as
+// v0.10 (SPEC_V0.10.md §5) — a THIRD, distinct namespace for fees
+// (ledger writes and, from Step 3, receipt numbering), same reasoning as
 // the exams prefix above: fees locks touch entirely different tables from
 // grades/exams, so there's no reason for them to contend with either
 // track, or with each other beyond the one real shared resource (a
-// school's receipt counter). No fees lock is taken anywhere yet — this is
-// a placeholder for the order Step 3 must follow once it adds the actual
-// key builders here:
-//   1. the student lock (`fees:student:${schoolId}:${studentId}`) — every
-//      ledger write (payment, adjustment, refund, reversal) takes this.
-//   2. the school receipt-counter lock
-//      (`fees:receipt-counter:${schoolId}`) — taken ONLY by a payment or
-//      refund, AFTER the student lock above, never before it and never
-//      without it.
-// Never reversed, never interleaved with the grades/exams orderings above
-// — fees locks are disjoint resources from both.
+// school's receipt counter, Step 3). Fixed order, never reversed, never
+// interleaved with the grades/exams orderings above — fees locks are
+// disjoint resources from both:
+//   1. studentLockKey below — every ledger write (charge generation,
+//      adjustment, and from Step 3: payment, refund, reversal) takes
+//      this, FIRST, before reading or writing anything else.
+//   2. the school receipt-counter lock (`fees:receipt-counter:${schoolId}`,
+//      Step 3 adds the builder) — taken ONLY by a payment or refund,
+//      AFTER the student lock above, never before it and never without it.
+
+export function studentLockKey(schoolId: string, studentId: string): string {
+  return `fees:student:${schoolId}:${studentId}`;
+}

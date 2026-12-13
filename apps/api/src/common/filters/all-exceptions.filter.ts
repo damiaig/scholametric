@@ -43,7 +43,13 @@ type LockContentionBody = Pick<ErrorBody, "statusCode" | "message" | "error"> & 
 // bugs, not contention, and are deliberately left unmapped here, falling
 // through to the generic 500 below rather than getting a misleading
 // "try again" message.
-function mapLockContentionError(exception: unknown): LockContentionBody | null {
+// Exported (v0.10 step 2, SPEC_V0.10.md §5) so FeesService.generateCharges
+// can reuse the SAME detection for its per-student "failed" bucket in a
+// class-arm batch (one student's lock-contention error must not abort
+// every other student's generation) — a single source of truth for what
+// counts as "retryable lock contention," rather than a second regex/code
+// check drifting from this one over time.
+export function mapLockContentionError(exception: unknown): LockContentionBody | null {
   const isPostgresLockTimeout =
     (exception instanceof Prisma.PrismaClientKnownRequestError &&
       exception.code === "P2010" &&

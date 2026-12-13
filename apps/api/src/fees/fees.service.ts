@@ -1,16 +1,31 @@
-import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
-import { Prisma } from "@prisma/client";
+import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
+import { LedgerEntryType, Prisma } from "@prisma/client";
+import { schoolToday } from "@scholametric/shared";
 import { PrismaService } from "../prisma/prisma.service";
 import { TenantContext } from "../common/tenant/tenant-context";
 import { forSchool } from "../common/tenant/for-school";
 import { paginate, type Paginated } from "../common/pagination/paginate";
-import { throwIfUniqueConstraint } from "../common/prisma/prisma-errors";
-import type { FeeSchedule, FeesStudentListItem } from "@scholametric/shared";
+import { PaginationQueryDto } from "../common/pagination/pagination-query.dto";
+import { throwIfForeignKeyConstraint, throwIfUniqueConstraint } from "../common/prisma/prisma-errors";
+import { runLockedTransaction } from "../common/prisma/locked-transaction";
+import { mapLockContentionError } from "../common/filters/all-exceptions.filter";
+import { studentLockKey } from "../grades/lock-keys";
+import type { AuthenticatedUser } from "../common/types/authenticated-user";
+import type {
+  FeeSchedule,
+  FeesStudentListItem,
+  GenerateChargesReport,
+  LedgerBalance,
+  LedgerEntryRecord,
+} from "@scholametric/shared";
+import { computeBalance, computeFifoTermBreakdown, type LedgerAggregateRow } from "./ledger-math";
 import { CreateFeeScheduleDto } from "./dto/create-fee-schedule.dto";
 import { UpdateFeeScheduleDto } from "./dto/update-fee-schedule.dto";
 import { ListFeeSchedulesQueryDto } from "./dto/list-fee-schedules-query.dto";
 import { ListFeesStudentsQueryDto } from "./dto/list-fees-students-query.dto";
 import { FeeScheduleItemDto } from "./dto/fee-schedule-item.dto";
+import { GenerateChargesDto } from "./dto/generate-charges.dto";
+import { CreateAdjustmentDto } from "./dto/create-adjustment.dto";
 
 const scheduleInclude = {
   items: { orderBy: { position: "asc" } },
@@ -18,8 +33,19 @@ const scheduleInclude = {
 
 type ScheduleRow = Prisma.FeeScheduleGetPayload<{ include: typeof scheduleInclude }>;
 
+type GenerationBucket = "created" | "alreadyComplete" | "scheduleChanged" | "unmatched" | "skippedInactive" | "failed";
+
+interface GenerationOutcome {
+  bucket: GenerationBucket;
+  count?: number;
+}
+
+type AggregateQueryClient = PrismaService | Prisma.TransactionClient;
+
 @Injectable()
 export class FeesService {
+  private readonly logger = new Logger(FeesService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly tenantContext: TenantContext,
@@ -148,10 +174,11 @@ export class FeesService {
 
   // Matches items by id — updates existing rows in place, inserts items
   // with no id, deletes rows whose id is no longer present. Never
-  // delete-and-recreate the whole set: Step 2's ledger CHARGE entries will
+  // delete-and-recreate the whole set: Step 2's ledger CHARGE entries
   // reference a fee_schedule_item by id, and an item a charge references
-  // can never be deleted (enforced there, not here — this step has no
-  // charges yet).
+  // can never be deleted — LedgerEntry.scheduleItem is onDelete: Restrict,
+  // so the deleteMany below throws P2003 if any removed item has a
+  // charge against it; caught below as a readable 409 instead of a raw 500.
   async updateSchedule(id: string, dto: UpdateFeeScheduleDto): Promise<FeeSchedule> {
     const schoolId = this.tenantContext.schoolId;
     const existing = await this.findScheduleOrThrow(schoolId, id);
@@ -168,31 +195,401 @@ export class FeesService {
     const incomingIds = new Set(dto.items.filter((item) => item.id).map((item) => item.id as string));
     const idsToDelete = existing.items.filter((item) => !incomingIds.has(item.id)).map((item) => item.id);
 
-    await this.prisma.$transaction(async (tx) => {
-      // v0.10 step 1 review — every write below filters on schoolId too,
-      // not just id/scheduleId: defense in depth, never trusting that an
-      // id reaching this point was already validated against the
-      // caller's tenant (it was, via existingIds above, but a write path
-      // should not depend on that alone).
-      if (idsToDelete.length > 0) {
-        await tx.feeScheduleItem.deleteMany({ where: { id: { in: idsToDelete }, schoolId } });
-      }
-      for (const [index, item] of dto.items.entries()) {
-        if (item.id) {
-          await tx.feeScheduleItem.updateMany({
-            where: { id: item.id, schoolId },
-            data: { name: item.name, amountKobo: item.amountKobo, position: index },
-          });
-        } else {
-          await tx.feeScheduleItem.create({
-            data: { schoolId, scheduleId: id, name: item.name, amountKobo: item.amountKobo, position: index },
-          });
+    try {
+      await this.prisma.$transaction(async (tx) => {
+        // v0.10 step 1 review — every write below filters on schoolId too,
+        // not just id/scheduleId: defense in depth, never trusting that an
+        // id reaching this point was already validated against the
+        // caller's tenant (it was, via existingIds above, but a write path
+        // should not depend on that alone).
+        if (idsToDelete.length > 0) {
+          await tx.feeScheduleItem.deleteMany({ where: { id: { in: idsToDelete }, schoolId } });
         }
-      }
-    });
+        for (const [index, item] of dto.items.entries()) {
+          if (item.id) {
+            await tx.feeScheduleItem.updateMany({
+              where: { id: item.id, schoolId },
+              data: { name: item.name, amountKobo: item.amountKobo, position: index },
+            });
+          } else {
+            await tx.feeScheduleItem.create({
+              data: { schoolId, scheduleId: id, name: item.name, amountKobo: item.amountKobo, position: index },
+            });
+          }
+        }
+      });
+    } catch (error) {
+      throwIfForeignKeyConstraint(error, "This fee item has charges against it and cannot be removed.");
+    }
 
     const updated = await this.prisma.feeSchedule.findUniqueOrThrow({ where: { id }, include: scheduleInclude });
     return toSchedule(updated);
+  }
+
+  // v0.10 step 2 (SPEC_V0.10.md §5/§6) — exactly one of dto.classArmId/
+  // dto.studentId (GenerateChargesDto's own cross-field validator). Both
+  // shapes run through the SAME per-student outcome function below, one
+  // transaction per student, sequentially (never Promise.all — a 100+
+  // student arm must not open 100 concurrent transactions competing for
+  // the connection pool at once). A single-student call turns its one
+  // outcome into the matching HTTP status (review item 2); a class-arm
+  // call always returns the full report, never erroring the whole batch.
+  async generateCharges(dto: GenerateChargesDto, currentUser: AuthenticatedUser): Promise<GenerateChargesReport> {
+    const schoolId = this.tenantContext.schoolId;
+    const term = await this.prisma.term.findFirst({ where: forSchool(schoolId, { id: dto.termId }) });
+    if (!term) {
+      throw new NotFoundException("Term not found.");
+    }
+
+    let studentIds: string[];
+    let targetId: string;
+    if (dto.studentId) {
+      const student = await this.prisma.student.findFirst({ where: forSchool(schoolId, { id: dto.studentId }) });
+      if (!student) {
+        throw new NotFoundException("Student not found.");
+      }
+      studentIds = [student.id];
+      targetId = student.id;
+    } else {
+      const classArm = await this.prisma.classArm.findFirst({ where: forSchool(schoolId, { id: dto.classArmId! }) });
+      if (!classArm) {
+        throw new NotFoundException("Class arm not found.");
+      }
+      const enrollments = await this.prisma.studentEnrollment.findMany({
+        where: { schoolId, classArmId: classArm.id, sessionId: term.sessionId },
+        select: { studentId: true },
+      });
+      studentIds = enrollments.map((enrollment) => enrollment.studentId);
+      targetId = classArm.id;
+    }
+
+    const report: GenerateChargesReport = {
+      id: targetId,
+      created: [],
+      alreadyComplete: [],
+      scheduleChanged: [],
+      unmatched: [],
+      skippedInactive: [],
+      failed: [],
+    };
+
+    for (const studentId of studentIds) {
+      const outcome = await this.generateChargesForOneStudent(schoolId, term, studentId, currentUser.userId);
+      switch (outcome.bucket) {
+        case "created":
+          report.created.push({ studentId, count: outcome.count! });
+          break;
+        case "alreadyComplete":
+          report.alreadyComplete.push(studentId);
+          break;
+        case "scheduleChanged":
+          report.scheduleChanged.push(studentId);
+          break;
+        case "unmatched":
+          report.unmatched.push(studentId);
+          break;
+        case "skippedInactive":
+          report.skippedInactive.push(studentId);
+          break;
+        case "failed":
+          report.failed.push(studentId);
+          break;
+      }
+    }
+
+    if (dto.studentId) {
+      this.throwForSingleStudentOutcome(report);
+    }
+
+    return report;
+  }
+
+  // review item 2 — single-student status mapping. Order matters:
+  // scheduleChanged is checked before the plainer unmatched/inactive
+  // cases since it's a more specific, more surprising state ("this used
+  // to work, now it doesn't" vs. "this never matched anything").
+  private throwForSingleStudentOutcome(report: GenerateChargesReport): void {
+    if (report.scheduleChanged.length > 0) {
+      throw new ConflictException(
+        "This student's residency or class level changed after charges were generated for this term under a different schedule. No new charges were created — correct the difference with an adjustment or a new charge next term.",
+      );
+    }
+    if (report.skippedInactive.length > 0) {
+      throw new BadRequestException("This student is not active and cannot be charged.");
+    }
+    if (report.unmatched.length > 0) {
+      throw new BadRequestException("No fee schedule matches this student's class level, residency, and term.");
+    }
+    if (report.failed.length > 0) {
+      throw new ServiceUnavailableException("Could not generate charges right now. Please try again in a moment.");
+    }
+    if (report.alreadyComplete.length > 0) {
+      // The double-click guard: every item this schedule has was already
+      // charged for this student and term, so a resubmit creates nothing.
+      throw new ConflictException("All items are already charged for this student and term.");
+    }
+    // Otherwise report.created is non-empty -> 201, handled by the
+    // controller's default POST status.
+  }
+
+  // One transaction per student. Review item 6 — class level comes from
+  // the student's enrollment in the TERM'S session (not their current,
+  // possibly different, class level), and the schedule-items read takes
+  // FOR KEY SHARE so a concurrent item delete (updateSchedule's deleteMany
+  // above) waits for this transaction instead of racing a half-deleted
+  // item into a charge row.
+  private async generateChargesForOneStudent(
+    schoolId: string,
+    term: { id: string; sessionId: string },
+    studentId: string,
+    recordedByUserId: string,
+  ): Promise<GenerationOutcome> {
+    try {
+      return await runLockedTransaction(this.prisma, async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${studentLockKey(schoolId, studentId)}))`;
+
+        // Fresh read under the lock, not whatever the caller had — same
+        // reasoning as grades.service.ts's termLock-then-fresh-term-read.
+        const student = await tx.student.findFirst({ where: { id: studentId, schoolId } });
+        if (!student || student.status !== "ACTIVE" || student.deletedAt !== null) {
+          return { bucket: "skippedInactive" };
+        }
+
+        const enrollment = await tx.studentEnrollment.findFirst({
+          where: { studentId, sessionId: term.sessionId },
+          include: { classArm: true },
+        });
+        if (!enrollment) {
+          return { bucket: "unmatched" };
+        }
+
+        const schedule = await tx.feeSchedule.findFirst({
+          where: {
+            schoolId,
+            termId: term.id,
+            classLevelId: enrollment.classArm.classLevelId,
+            residency: student.residency,
+          },
+        });
+        if (!schedule) {
+          return { bucket: "unmatched" };
+        }
+
+        const existingCharges = await tx.ledgerEntry.findMany({
+          where: { schoolId, studentId, termId: term.id, type: LedgerEntryType.CHARGE },
+          include: { scheduleItem: true },
+        });
+        // review item 1 — a 4th bucket: this student already has charges
+        // for this term under a DIFFERENT schedule than the one their
+        // CURRENT residency/class-level resolves to (a mid-term switch).
+        // No new charges either way — a mid-term switch takes effect next
+        // term, never retroactively (docs/DECISIONS.md).
+        if (existingCharges.some((charge) => charge.scheduleItem?.scheduleId !== schedule.id)) {
+          return { bucket: "scheduleChanged" };
+        }
+
+        const items = await tx.$queryRaw<{ id: string; amount_kobo: number }[]>`
+          SELECT id, amount_kobo FROM fee_schedule_items WHERE schedule_id = ${schedule.id}::uuid FOR KEY SHARE
+        `;
+        const alreadyChargedItemIds = new Set(existingCharges.map((charge) => charge.scheduleItemId));
+        const missingItems = items.filter((item) => !alreadyChargedItemIds.has(item.id));
+        if (missingItems.length === 0) {
+          return { bucket: "alreadyComplete" };
+        }
+
+        try {
+          await tx.ledgerEntry.createMany({
+            data: missingItems.map((item) => ({
+              schoolId,
+              studentId,
+              termId: term.id,
+              type: LedgerEntryType.CHARGE,
+              amountKobo: item.amount_kobo,
+              scheduleItemId: item.id,
+              // PROVE finding: Prisma's client rejects a bare "YYYY-MM-DD"
+              // string for a @db.Date field ("premature end of input,
+              // expected ISO-8601 DateTime") — same conversion
+              // homework.service.ts already uses for its own @db.Date
+              // dueDate writes.
+              entryDate: new Date(`${schoolToday()}T00:00:00Z`),
+              recordedByUserId,
+            })),
+          });
+        } catch (error) {
+          // Backstop only (review item 6: "index is the backstop") — the
+          // advisory lock above already serializes same-student
+          // generation, so this path means the idempotency partial index
+          // caught a race nothing upstream should have let through.
+          if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+            return { bucket: "alreadyComplete" };
+          }
+          throw error;
+        }
+
+        return { bucket: "created", count: missingItems.length };
+      });
+    } catch (error) {
+      // review item 2 — a per-student retryable failure (lock timeout or
+      // pool exhaustion) must not abort every other student's generation
+      // in a class-arm batch; reuses AllExceptionsFilter's own detection
+      // so "what counts as retryable" has one definition, not two.
+      if (mapLockContentionError(error)) {
+        return { bucket: "failed" };
+      }
+      // review round 3 — an UNEXPECTED (non-lock) error used to rethrow
+      // here, aborting every other student in the same class-arm batch
+      // over one student's problem. Bucket it as "failed" like the
+      // retryable case so the batch still completes, but log it (unlike
+      // the retryable case, which is routine and already logged by
+      // AllExceptionsFilter elsewhere) — "failed" alone would make a
+      // genuine bug indistinguishable from an ordinary lock timeout.
+      this.logger.error(
+        `generateChargesForOneStudent failed unexpectedly (schoolId=${schoolId}, studentId=${studentId}, termId=${term.id})`,
+        error instanceof Error ? error.stack : error,
+      );
+      return { bucket: "failed" };
+    }
+  }
+
+  // v0.10 step 2 (SPEC_V0.10.md §4/§5, review item 2) — termId required
+  // (the cap is scoped to one term); amount capped under the NET
+  // adjustment already in effect for that term (ADJUSTMENT minus any
+  // REVERSAL of an ADJUSTMENT — review item 3, adjustments are reversible;
+  // the reversal endpoint itself is Step 3). entryDate defaults to
+  // schoolToday() and is rejected if it's in the future — not expressible
+  // as a DTO decorator since "the future" depends on the call time.
+  async createAdjustment(studentId: string, dto: CreateAdjustmentDto, currentUser: AuthenticatedUser): Promise<LedgerEntryRecord> {
+    const schoolId = this.tenantContext.schoolId;
+    const student = await this.prisma.student.findFirst({ where: forSchool(schoolId, { id: studentId, deletedAt: null }) });
+    if (!student) {
+      throw new NotFoundException("Student not found.");
+    }
+    const term = await this.prisma.term.findFirst({ where: forSchool(schoolId, { id: dto.termId }) });
+    if (!term) {
+      throw new NotFoundException("Term not found.");
+    }
+
+    const entryDate = dto.entryDate ?? schoolToday();
+    if (entryDate > schoolToday()) {
+      throw new BadRequestException("entryDate cannot be in the future.");
+    }
+
+    return runLockedTransaction(this.prisma, async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${studentLockKey(schoolId, studentId)}))`;
+
+      const aggregate = await this.aggregateLedgerForStudent(tx, schoolId, studentId);
+      const termRows = aggregate.filter((row) => row.effectiveTermId === dto.termId);
+      const chargedKobo = sumRows(termRows, (row) => row.type === LedgerEntryType.CHARGE);
+      const netAdjustedKobo =
+        sumRows(termRows, (row) => row.type === LedgerEntryType.ADJUSTMENT) -
+        sumRows(termRows, (row) => row.type === LedgerEntryType.REVERSAL && row.reversedType === LedgerEntryType.ADJUSTMENT);
+      const cap = chargedKobo - netAdjustedKobo;
+
+      if (BigInt(dto.amountKobo) > cap) {
+        throw new BadRequestException(
+          `Amount exceeds the ${cap} kobo still charged for this term after existing adjustments.`,
+        );
+      }
+
+      const created = await tx.ledgerEntry.create({
+        data: {
+          schoolId,
+          studentId,
+          termId: dto.termId,
+          type: LedgerEntryType.ADJUSTMENT,
+          amountKobo: dto.amountKobo,
+          reason: dto.reason,
+          // PROVE finding: Prisma's client rejects a bare "YYYY-MM-DD"
+          // string for a @db.Date field — entryDate itself stays a plain
+          // string above (correct for the string comparison against
+          // schoolToday() just above), converted only here at the point
+          // of the actual write, same as generateChargesForOneStudent's
+          // identical fix.
+          entryDate: new Date(`${entryDate}T00:00:00Z`),
+          recordedByUserId: currentUser.userId,
+        },
+      });
+      return toLedgerEntryRecord(created);
+    });
+  }
+
+  // v0.10 step 2 (SPEC_V0.10.md §4) — review item 3: the DB aggregate
+  // (GROUP BY type and effective term, reversals joined to the type AND
+  // term they reverse) is the source of truth; computeBalance/
+  // computeFifoTermBreakdown (ledger-math.ts) only ever consume ITS
+  // output, never raw entry rows. effective_term_id is
+  // COALESCE(le.term_id, reversed.term_id) — a REVERSAL's own term_id may
+  // be null (it reverses a PAYMENT/REFUND, which aren't term-scoped), but
+  // a REVERSAL of an ADJUSTMENT must still land in that adjustment's term
+  // for the per-term cap/FIFO math to see it.
+  async getLedger(
+    studentId: string,
+    query: PaginationQueryDto,
+  ): Promise<{ entries: Paginated<LedgerEntryRecord>; balance: LedgerBalance }> {
+    const schoolId = this.tenantContext.schoolId;
+    const student = await this.prisma.student.findFirst({ where: forSchool(schoolId, { id: studentId }) });
+    if (!student) {
+      throw new NotFoundException("Student not found.");
+    }
+
+    const [rows, total] = await this.prisma.$transaction([
+      this.prisma.ledgerEntry.findMany({
+        where: { schoolId, studentId },
+        orderBy: [{ entryDate: "desc" }, { createdAt: "desc" }, { id: "asc" }],
+        skip: (query.page - 1) * query.pageSize,
+        take: query.pageSize,
+      }),
+      this.prisma.ledgerEntry.count({ where: { schoolId, studentId } }),
+    ]);
+
+    const aggregate = await this.aggregateLedgerForStudent(this.prisma, schoolId, studentId);
+    const balanceKobo = computeBalance(aggregate);
+
+    const termIds = [...new Set(aggregate.map((row) => row.effectiveTermId).filter((id): id is string => id !== null))];
+    // review round 3 — schoolId on this lookup too, even though termIds
+    // here only ever came from THIS school's own aggregate rows above
+    // (defense in depth per CLAUDE.md §4: every Prisma query on a tenant
+    // table filters by school_id structurally, not only when a bug could
+    // otherwise leak across tenants).
+    const terms =
+      termIds.length > 0 ? await this.prisma.term.findMany({ where: { schoolId, id: { in: termIds } }, orderBy: { startsOn: "asc" } }) : [];
+    const fifo = computeFifoTermBreakdown(aggregate, terms.map((term) => term.id));
+
+    return {
+      entries: paginate(rows.map(toLedgerEntryRecord), total, query.page, query.pageSize),
+      balance: {
+        balanceKobo: Number(balanceKobo),
+        creditKobo: Number(fifo.creditKobo),
+        perTerm: fifo.perTerm.map((term) => ({
+          termId: term.termId,
+          chargedKobo: Number(term.chargedKobo),
+          adjustedKobo: Number(term.adjustedKobo),
+          outstandingKobo: Number(term.outstandingKobo),
+        })),
+      },
+    };
+  }
+
+  private async aggregateLedgerForStudent(client: AggregateQueryClient, schoolId: string, studentId: string): Promise<LedgerAggregateRow[]> {
+    const rows = await client.$queryRaw<
+      { effective_term_id: string | null; type: LedgerEntryType; reversed_type: LedgerEntryType | null; total_kobo: bigint }[]
+    >`
+      SELECT
+        COALESCE(le.term_id, reversed.term_id) AS effective_term_id,
+        le.type AS type,
+        reversed.type AS reversed_type,
+        SUM(le.amount_kobo)::bigint AS total_kobo
+      FROM ledger_entries le
+      LEFT JOIN ledger_entries reversed ON reversed.id = le.reverses_entry_id
+      WHERE le.school_id = ${schoolId}::uuid AND le.student_id = ${studentId}::uuid
+      GROUP BY COALESCE(le.term_id, reversed.term_id), le.type, reversed.type
+    `;
+    return rows.map((row) => ({
+      effectiveTermId: row.effective_term_id,
+      type: row.type,
+      reversedType: row.reversed_type,
+      totalKobo: BigInt(row.total_kobo),
+    }));
   }
 
   private async findScheduleOrThrow(schoolId: string, id: string): Promise<ScheduleRow> {
@@ -205,6 +602,26 @@ export class FeesService {
     }
     return schedule;
   }
+}
+
+function sumRows(rows: LedgerAggregateRow[], predicate: (row: LedgerAggregateRow) => boolean): bigint {
+  return rows.filter(predicate).reduce((sum, row) => sum + row.totalKobo, 0n);
+}
+
+function toLedgerEntryRecord(entry: Prisma.LedgerEntryGetPayload<Record<string, never>>): LedgerEntryRecord {
+  return {
+    id: entry.id,
+    type: entry.type,
+    termId: entry.termId,
+    amountKobo: entry.amountKobo,
+    description: entry.description,
+    scheduleItemId: entry.scheduleItemId,
+    reversesEntryId: entry.reversesEntryId,
+    reason: entry.reason,
+    entryDate: entry.entryDate.toISOString().slice(0, 10),
+    recordedByUserId: entry.recordedByUserId,
+    createdAt: entry.createdAt.toISOString(),
+  };
 }
 
 // v0.10 step 1 review — cross-item rules, same precedent as

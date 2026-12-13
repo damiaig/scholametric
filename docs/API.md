@@ -3073,12 +3073,13 @@ no separate parent-only method, matching Homework's own precedent. **Response `2
 
 ---
 
-## Fees (v0.10 step 1, SPEC_V0.10.md §4/§5)
+## Fees (v0.10 steps 1-2, SPEC_V0.10.md §3/§4/§5/§6)
 
-Module `fees`. Step 1 scope only — schedules + the Bursar's own student lookup; no
-charges, ledger, payments, receipts, plans, or notices yet (those land in Steps 2-4).
-See `PATCH /students/:id/residency` and `PATCH /schools/:id/has-boarding` above, both
-part of this same step.
+Module `fees`. Step 1: schedules + the Bursar's own student lookup. Step 2: charge
+generation and the ledger (adjustments, balance/FIFO read). No payments, receipts,
+refunds, reversals, plans, or notices yet (those land in Steps 3-4). See
+`PATCH /students/:id/residency` and `PATCH /schools/:id/has-boarding` above, both part
+of Step 1.
 
 ### `GET /fees/students?search=&page=&pageSize=`
 
@@ -3130,7 +3131,66 @@ no charges exist yet in Step 1).
 `fee_schedule_items` carries its own `school_id` (not just reachable through its parent
 `fee_schedule`) — every direct item write (`PATCH`'s update/insert/delete) filters on it
 explicitly, matching CLAUDE.md §4's rule that every tenant table carries its own
-`school_id`.
+`school_id`. Once a charge references an item (Step 2), that item cannot be deleted —
+`PATCH` returns `409` instead of removing it.
+
+### `POST /fees/charges/generate`
+
+`PROPRIETOR`, `SCHOOL_ADMIN`, or `BURSAR`. Body: `{ termId, classArmId? | studentId? }`
+— exactly one of `classArmId`/`studentId` (`400` on both or neither). Creates one
+`CHARGE` ledger entry per item of the fee schedule matching each targeted student's
+class level (from their enrollment in the **term's own session**, not their current
+one) and residency, for that term. Idempotent per `(student, term, schedule item)` —
+enforced by a partial unique index at the DB level, not just application logic.
+
+A student whose residency or class level changed since an earlier generation for this
+term (so their existing charges belong to a *different* schedule than the one their
+current state resolves to) gets **no new charges either way** — a mid-term switch takes
+effect starting the next term generated (`docs/DECISIONS.md`).
+
+For a **single student** (`studentId`), the response status is the targeted student's
+own outcome: `201` with `{ id, created: [{ studentId, count }], ... }` on success; `409`
+if every item is already charged (a resubmit guard) or if their schedule changed as
+above; `400` if no schedule matches their class level/residency/term, or if they're not
+`ACTIVE`/are soft-deleted; `503` on a retryable lock-contention error.
+
+For a **class arm** (`classArmId`), the call always returns `200`/`201` with a full
+report and never errors for the batch as a whole: `{ id: classArmId, created: [{
+studentId, count }], alreadyComplete: string[], scheduleChanged: string[], unmatched:
+string[], skippedInactive: string[], failed: string[] }`. `id` is the real targeted
+student/class-arm id — also what the `audit_logs` row (`"ledgerEntry"`/`"generate"`) is
+keyed on, there being no single created/updated resource of its own for a batch report.
+
+### `POST /fees/students/:id/adjustments`
+
+`PROPRIETOR`/`SCHOOL_ADMIN` only — **never** `BURSAR` (§5's table). Body: `{ termId,
+amountKobo, reason, entryDate? }`. `amountKobo` must be a positive integer no larger
+than `MAX_ADJUSTMENT_KOBO`, **and** no larger than the net charge still standing for
+that term (`sum(CHARGE) - sum(ADJUSTMENT) + sum(REVERSAL of an ADJUSTMENT)` for that
+term) — `400` over either ceiling. `reason` is required and rejected if blank after
+trimming (mirrors a DB `CHECK`). `entryDate` defaults to `schoolToday()` (Africa/Lagos)
+and is `400` if it's in the future. `404` if the student or term doesn't exist in this
+school. Writes an `audit_logs` row (`"ledgerEntry"`/`"adjustment"`).
+
+The reversal endpoint itself is Step 3, but an adjustment is reversible by design — a
+`REVERSAL` row referencing it frees up this cap again (`docs/DECISIONS.md`).
+
+### `GET /fees/students/:id/ledger?page=&pageSize=`
+
+`PROPRIETOR`, `SCHOOL_ADMIN`, or `BURSAR`. **Response `200`**: `{ entries: { items:
+LedgerEntryRecord[], total, page, pageSize }, balance: { balanceKobo, creditKobo,
+perTerm: [{ termId, chargedKobo, adjustedKobo, outstandingKobo }] } }`. `entries` is
+paginated; `balance` is always computed over the student's **entire** ledger (a DB
+`GROUP BY` aggregate, never a JS-side sum over a page of fetched rows — the
+`amount_kobo` column is 32-bit, but a school-wide total can and does exceed it).
+`perTerm` lists only the terms that actually appear in the ledger, oldest first;
+payments are applied to them FIFO (oldest term's outstanding charge first).
+`creditKobo` is money paid in beyond every term's outstanding charge, minus net
+refunds. `404` cross-tenant.
+
+`ledger_entries` is append-only: no route or service method updates or deletes a row,
+backed by a `BEFORE UPDATE OR DELETE` trigger at the database level (`docs/
+DECISIONS.md`) — not just the absence of a service method.
 
 ---
 
