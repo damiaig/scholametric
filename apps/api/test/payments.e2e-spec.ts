@@ -6,6 +6,7 @@ import { createTestApp } from "./utils/create-test-app";
 import { loginAs } from "./utils/login";
 import { deleteLedgerEntriesForStudents } from "./ledger-test-helpers";
 import { PrismaService } from "../src/prisma/prisma.service";
+import { FeesService } from "../src/fees/fees.service";
 
 const FAKE_ID = "00000000-0000-0000-0000-000000000000";
 
@@ -26,6 +27,13 @@ describe("POST /fees/students/:id/payments (e2e) — SPEC_V0.10.md §2/§4/§5",
   let sunriseId: string;
   let sunriseAdminUserId: string;
   let admissionCounter = 9100;
+  // Synthetic receipt numbers for the test-seam hook below — a plain
+  // monotonic counter, not derived from receipt_counters.last_number
+  // (which the hook deliberately bypasses): two hook calls computing the
+  // same "+offset" from an UNCHANGED last_number would collide with each
+  // other's own leftover row, exactly as this file's own 500-offset
+  // literal did before this fix.
+  let syntheticReceiptNumber = 900000;
   const createdStudentIds: string[] = [];
 
   const auth = (token: string) => ({ Authorization: `Bearer ${token}` });
@@ -352,6 +360,114 @@ describe("POST /fees/students/:id/payments (e2e) — SPEC_V0.10.md §2/§4/§5",
       const totalPayments = await prisma.ledgerEntry.count({ where: { studentId: { in: [studentA.id, studentB.id] }, type: "PAYMENT" } });
       expect(totalPayments).toBe(1);
     });
+
+    // Review item 3(b) — the P2002 recovery branch only fires under a
+    // genuine race (timing-dependent — see the two Promise.all tests
+    // above). This forces it deterministically, every run, via
+    // FeesService's own test-only seam (fees.service.ts's
+    // testHookAfterIdempotencyPrecheck, a no-op in production): the hook
+    // inserts a "winning" row directly, between THIS request's own
+    // pre-check (which finds nothing) and its insert (which then hits
+    // the now-real conflict) — simulating another request's commit
+    // landing in exactly that window, without relying on real
+    // concurrency or timing to produce it.
+    describe("deterministic P2002 recovery (test seam, not a race)", () => {
+      // FeesService is request-scoped (depends on request-scoped
+      // TenantContext) — a NEW instance backs every HTTP call, so the
+      // hook must be a STATIC property (see fees.service.ts's own
+      // comment on it), never an instance grabbed via app.get()/resolve().
+      let originalHook: typeof FeesService.testHookAfterIdempotencyPrecheck;
+
+      beforeEach(() => {
+        originalHook = FeesService.testHookAfterIdempotencyPrecheck;
+      });
+
+      afterEach(() => {
+        FeesService.testHookAfterIdempotencyPrecheck = originalHook;
+      });
+
+      async function getLastNumber(): Promise<number> {
+        const rows = await prisma.$queryRaw<{ last_number: number }[]>`SELECT last_number FROM receipt_counters WHERE school_id = ${sunriseId}::uuid`;
+        return rows[0]?.last_number ?? 0;
+      }
+
+      it("matching body: replays 200 with the winning row, and consumes no extra receipt number", async () => {
+        const student = await createScratchStudent();
+        const key = randomUUID();
+        const body = { amountKobo: 321_00, method: "CASH" as const, reference: undefined, entryDate: schoolToday() };
+
+        const before = await getLastNumber();
+        let winningReceiptNumber!: number;
+        FeesService.testHookAfterIdempotencyPrecheck = async () => {
+          syntheticReceiptNumber += 1;
+          winningReceiptNumber = syntheticReceiptNumber; // explicit, bypasses the counter entirely
+          await prisma.ledgerEntry.create({
+            data: {
+              schoolId: sunriseId,
+              studentId: student.id,
+              type: "PAYMENT",
+              amountKobo: body.amountKobo,
+              method: body.method,
+              receiptNumber: winningReceiptNumber,
+              entryDate: new Date(`${body.entryDate}T00:00:00Z`),
+              recordedByUserId: sunriseAdminUserId,
+              idempotencyKey: key,
+            },
+          });
+        };
+
+        const response = await request(app.getHttpServer())
+          .post(`/api/v1/fees/students/${student.id}/payments`)
+          .set(auth(sunriseAdminToken))
+          .send({ amountKobo: body.amountKobo, method: body.method, entryDate: body.entryDate, idempotencyKey: key });
+
+        expect(response.status).toBe(200);
+        expect(response.body.receiptNumber).toBe(winningReceiptNumber);
+
+        const after = await getLastNumber();
+        expect(after).toBe(before); // the failed attempt's own increment was rolled back with its transaction
+
+        const paymentCount = await prisma.ledgerEntry.count({ where: { studentId: student.id, type: "PAYMENT" } });
+        expect(paymentCount).toBe(1);
+      });
+
+      it("different body (amount differs): 409s, and consumes no extra receipt number", async () => {
+        const student = await createScratchStudent();
+        const key = randomUUID();
+
+        const before = await getLastNumber();
+        FeesService.testHookAfterIdempotencyPrecheck = async () => {
+          syntheticReceiptNumber += 1;
+          const winningReceiptNumber = syntheticReceiptNumber;
+          await prisma.ledgerEntry.create({
+            data: {
+              schoolId: sunriseId,
+              studentId: student.id,
+              type: "PAYMENT",
+              amountKobo: 999_00, // deliberately different from the request body below
+              method: "CASH",
+              receiptNumber: winningReceiptNumber,
+              entryDate: new Date(`${schoolToday()}T00:00:00Z`),
+              recordedByUserId: sunriseAdminUserId,
+              idempotencyKey: key,
+            },
+          });
+        };
+
+        const response = await request(app.getHttpServer())
+          .post(`/api/v1/fees/students/${student.id}/payments`)
+          .set(auth(sunriseAdminToken))
+          .send({ amountKobo: 321_00, method: "CASH", idempotencyKey: key });
+
+        expect(response.status).toBe(409);
+
+        const after = await getLastNumber();
+        expect(after).toBe(before);
+
+        const paymentCount = await prisma.ledgerEntry.count({ where: { studentId: student.id, type: "PAYMENT" } });
+        expect(paymentCount).toBe(1); // only the hook's own direct insert — the request's own attempt never committed
+      });
+    });
   });
 
   // SPEC_V0.10.md §8 — "parallel payments for one student produce unique,
@@ -379,6 +495,34 @@ describe("POST /fees/students/:id/payments (e2e) — SPEC_V0.10.md §2/§4/§5",
 
       const totalKobo = await prisma.ledgerEntry.aggregate({ where: { studentId: student.id, type: "PAYMENT" }, _sum: { amountKobo: true } });
       expect(totalKobo._sum.amountKobo).toBe(500_00);
+    });
+
+    // Review item 2 — the test above only proves gap-free numbering under
+    // the per-STUDENT lock, which already fully serializes same-student
+    // requests regardless of the receipt-counter mechanism's own
+    // correctness. receipt_counters is scoped per SCHOOL, not per
+    // student, so the real cross-request contention this counter exists
+    // for is BETWEEN different students. 5 different students, 5
+    // different advisory locks — nothing else serializes them.
+    it("5 parallel payments across 5 DIFFERENT students (same school) get 5 unique, gap-free receipt numbers", async () => {
+      const students = await Promise.all(Array.from({ length: 5 }, () => createScratchStudent()));
+      const responses = await Promise.all(
+        students.map((student) =>
+          request(app.getHttpServer())
+            .post(`/api/v1/fees/students/${student.id}/payments`)
+            .set(auth(sunriseAdminToken))
+            .send({ amountKobo: 100_00, method: "CASH", idempotencyKey: randomUUID() }),
+        ),
+      );
+      for (const response of responses) {
+        expect(response.status).toBe(201);
+      }
+
+      const numbers = responses.map((r) => r.body.receiptNumber as number).sort((a, b) => a - b);
+      expect(new Set(numbers).size).toBe(5);
+      for (let i = 1; i < numbers.length; i++) {
+        expect(numbers[i]).toBe(numbers[i - 1] + 1);
+      }
     });
   });
 
@@ -411,6 +555,29 @@ describe("POST /fees/students/:id/payments (e2e) — SPEC_V0.10.md §2/§4/§5",
       await expect(
         rawInsert({ studentId: student.id, type: "PAYMENT", amountKobo: 1_00, method: "CASH" }),
       ).rejects.toThrow(/ledger_entries_type_shape_chk/);
+    });
+
+    // Review item 3(a) — the idempotency guard's actual backstop, proven
+    // directly and deterministically (no HTTP layer, no timing), same
+    // style as ledger-read.e2e-spec.ts's own index/trigger-existence
+    // assertions.
+    it("the idempotency_key partial unique index exists", async () => {
+      const rows = await prisma.$queryRaw<{ exists: boolean }[]>`
+        SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'ledger_entries_idempotency_key_key') AS exists
+      `;
+      expect(rows[0].exists).toBe(true);
+    });
+
+    it("two direct inserts with the same (school_id, idempotency_key) — the second fails with a unique violation", async () => {
+      const studentA = await createScratchStudent();
+      const studentB = await createScratchStudent();
+      const key = randomUUID();
+
+      await rawInsert({ studentId: studentA.id, type: "PAYMENT", amountKobo: 1_00, method: "CASH", receiptNumber: 60001, idempotencyKey: key });
+
+      await expect(
+        rawInsert({ studentId: studentB.id, type: "PAYMENT", amountKobo: 2_00, method: "CASH", receiptNumber: 60002, idempotencyKey: key }),
+      ).rejects.toThrow(/Unique constraint failed/);
     });
   });
 

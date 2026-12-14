@@ -9585,3 +9585,46 @@ bank reference); always required on a REFUND (Step 3b). Mirrored exactly between
 `generateChargesForOneStudent`'s (ACTIVE-only) — a payment settles money already owed, which
 outlives the student's active enrollment (SPEC_V0.10.md §5's "student leaving" rule). Tested
 directly against a WITHDRAWN student and a soft-deleted one.
+
+## 2026-12-14 — v0.10 step 3a, second review round: a genuine counter-test gap, and a deterministic idempotency proof
+Two gaps found by review, both fixed:
+
+**Counter-test sensitivity**: the original "5 parallel payments... gap-free receipt numbers" test
+only ever used ONE student — same-student requests already fully serialize on the per-student
+advisory lock regardless of whether `receipt_counters`' own increment is correct, so the test
+could never have caught a broken counter mechanism. Added a second test, 5 DIFFERENT students
+(same school) concurrently, which is the real cross-request contention `receipt_counters`
+exists for. Mutation-tested by replacing the atomic `INSERT ... ON CONFLICT DO UPDATE ...
+RETURNING` with a non-atomic SELECT-then-UPDATE (15ms artificial delay between them, to make the
+TOCTOU window observable) and removing the advisory lock: the new test FAILS, via two different
+mechanisms depending on whether `receipt_counters` already had a row for the school — a PK
+collision on `school_id` (fresh DB, both concurrent INSERTs race) or a `(school_id,
+receipt_number)` unique violation (warm DB, two requests compute the identical next number — a
+textbook lost update). Reverted; the SAME-student test (where the lock alone already serializes
+everything) was unaffected by either mutation, confirming it was never testing the counter
+mechanism specifically.
+
+**Deterministic idempotency proof**: the two existing `Promise.all`-based idempotency tests
+exercise the P2002 recovery branch (`FeesService.createPayment`'s catch block) only when a real
+race actually lands in the narrow window between the in-lock pre-check and the insert — true
+under genuine concurrency, but not something a single test run can guarantee hit every time.
+Added: (a) a pure DB-level test — two direct `ledgerEntry.create()` calls with the same
+`(school_id, idempotency_key)`, asserting the second throws a unique-constraint error, plus an
+index-existence assertion in `ledger-read.e2e-spec.ts`'s own style; (b) a new STATIC test seam,
+`FeesService.testHookAfterIdempotencyPrecheck` (a no-op in production), called right after the
+pre-check and before the receipt-counter lock — a test can monkey-patch it to insert a
+"winning" row deterministically at exactly that point, forcing the P2002 branch on every run,
+not just a lucky one. Had to be `static`, not an instance property: `FeesService` is
+request-scoped (it depends on the request-scoped `TenantContext`), so a fresh instance backs
+every HTTP call and a test can never reliably hold the one instance that will serve its own
+request via `app.get()`/`app.resolve()` — a static class property sidesteps that entirely, since
+every instance reads the same shared hook. Two scenarios: a matching-body replay (200, same
+receipt number as the "winning" row, and `receipt_counters.last_number` unchanged — the failed
+attempt's own increment rolled back with its transaction) and a different-body conflict (409,
+same unchanged-counter assertion). A real bug surfaced while writing these: both tests initially
+computed their synthetic "winning" receipt number as `last_number + 500`, a fixed offset from a
+value the hook itself never advances — two tests in the same file run computed the IDENTICAL
+number and collided with each other's own leftover row. Fixed with a plain per-file monotonic
+counter instead of a derived offset. Mutation-checked: commenting out the P2002 catch entirely
+makes both new deterministic tests fail with a raw 500 (the error propagates unhandled), exactly
+as the two timing-dependent tests already implied but couldn't prove on every single run.

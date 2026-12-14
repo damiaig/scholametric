@@ -55,6 +55,18 @@ export class FeesService {
     private readonly tenantContext: TenantContext,
   ) {}
 
+  // Review item 3(b) — TEST SEAM, no-op in production; never called with
+  // intent outside payments.e2e-spec.ts, which monkey-patches this exact
+  // static property for the duration of one test, then restores it.
+  // `static`, not an instance property: FeesService is request-scoped
+  // (it depends on the request-scoped TenantContext), so a NEW instance
+  // backs every HTTP call — a test can never reliably get a HANDLE on
+  // the specific instance that will serve its own request via app.get()/
+  // app.resolve(). A static class property has no such problem: every
+  // instance, however many Nest creates, reads the one shared hook. See
+  // createPayment's own call site for why this exists.
+  static testHookAfterIdempotencyPrecheck: () => Promise<void> = async () => {};
+
   // GET /fees/students (SPEC_V0.10.md §5) — the Bursar's own, narrower
   // lookup. Deliberately NOT a call into StudentsService: the Bursar must
   // never reach GET /students, so this stays its own query with its own,
@@ -561,6 +573,16 @@ export class FeesService {
         if (existing) {
           return { kind: "existing" as const, entry: existing };
         }
+
+        // Review item 3(b) — TEST SEAM, no-op in production. A real race
+        // between this pre-check and the insert below only happens under
+        // genuine concurrency (see payments.e2e-spec.ts's own
+        // Promise.all-based test), which is timing-dependent, not
+        // deterministic. This hook lets a test insert a conflicting row
+        // deterministically at exactly this point, forcing the P2002
+        // recovery branch below every single time, to assert its
+        // replay/409 behavior without relying on a race window.
+        await FeesService.testHookAfterIdempotencyPrecheck();
 
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${receiptCounterLockKey(schoolId)}))`;
 
