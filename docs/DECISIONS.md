@@ -9632,7 +9632,8 @@ as the two timing-dependent tests already implied but couldn't prove on every si
 ## 2026-12-14 — v0.10 step 3a, third review round: a real validation gap, and an ordering bug in round 1's own @Res() fix
 Two required changes:
 
-**`@ValidateIf(false)` skips every decorator after it, not just the "required" ones.**
+**`@ValidateIf(false)` skips every OTHER validator on that property, regardless of decorator
+order — not just the ones textually written after it, and not just the "required" ones.**
 `CreatePaymentDto.reference`'s original shape (`@ValidateIf(isBankOrPos)` guarding
 `@IsString`/`@MinLength`/`@MaxLength`) left a CASH/OTHER reference completely unvalidated
 whenever the guard was false — contrary to its own comment, which claimed a value sent anyway

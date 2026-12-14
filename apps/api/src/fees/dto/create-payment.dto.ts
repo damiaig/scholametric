@@ -24,8 +24,10 @@ import { MAX_PAYMENT_KOBO } from "@scholametric/shared";
 // optional (review item 4/5): an optional field is too easy for a future
 // caller to forget, and this is a real money-duplication risk if skipped.
 //
-// review round 3 — @ValidateIf(false) skips EVERY decorator after it on
-// the same property, not just the "required" ones: the original shape
+// review round 3 — @ValidateIf(false) skips every OTHER validator on
+// that property, regardless of decorator order (not just the ones
+// textually written after it, and not just the "required" ones): the
+// original shape
 // (@ValidateIf guarding @IsString/@MinLength/@MaxLength) left a CASH/
 // OTHER reference completely unvalidated whenever the condition was
 // false, contradicting its own comment ("still validated if present").

@@ -126,63 +126,70 @@ describe(`property (e2e): random payment/reversal sequences via the real API —
     return student;
   }
 
-  it("20 random sequences: the API's own reported balance always matches an independent recomputation over its own returned entries", async () => {
-    for (let iteration = 0; iteration < 20; iteration++) {
-      const student = await createScratchStudent();
-      const activePaymentIds: string[] = [];
-      const steps = 3 + Math.floor(random() * 6);
+  it(
+    "20 random sequences: the API's own reported balance always matches an independent recomputation over its own returned entries",
+    async () => {
+      for (let iteration = 0; iteration < 20; iteration++) {
+        const student = await createScratchStudent();
+        const activePaymentIds: string[] = [];
+        const steps = 3 + Math.floor(random() * 6);
 
-      for (let step = 0; step < steps; step++) {
-        const roll = random();
-        if (roll < 0.65 || activePaymentIds.length === 0) {
-          const amountKobo = 100_00 + Math.floor(random() * 10_000_00);
-          const response = await request(app.getHttpServer())
-            .post(`/api/v1/fees/students/${student.id}/payments`)
-            .set(auth(adminToken))
-            .send({ amountKobo, method: "CASH", idempotencyKey: randomUUID() });
-          assertInSequence(response.status === 201, { iteration, step, studentId: student.id }, `payment creation expected 201, got ${response.status} (${JSON.stringify(response.body)})`);
-          activePaymentIds.push(response.body.id);
-        } else {
-          const index = Math.floor(random() * activePaymentIds.length);
-          const [targetId] = activePaymentIds.splice(index, 1);
-          const response = await request(app.getHttpServer())
-            .post(`/api/v1/fees/entries/${targetId}/reversal`)
-            .set(auth(adminToken))
-            .send({ reason: "Property test reversal" });
-          assertInSequence(response.status === 201, { iteration, step, studentId: student.id }, `reversal expected 201, got ${response.status} (${JSON.stringify(response.body)})`);
+        for (let step = 0; step < steps; step++) {
+          const roll = random();
+          if (roll < 0.65 || activePaymentIds.length === 0) {
+            const amountKobo = 100_00 + Math.floor(random() * 10_000_00);
+            const response = await request(app.getHttpServer())
+              .post(`/api/v1/fees/students/${student.id}/payments`)
+              .set(auth(adminToken))
+              .send({ amountKobo, method: "CASH", idempotencyKey: randomUUID() });
+            assertInSequence(response.status === 201, { iteration, step, studentId: student.id }, `payment creation expected 201, got ${response.status} (${JSON.stringify(response.body)})`);
+            activePaymentIds.push(response.body.id);
+          } else {
+            const index = Math.floor(random() * activePaymentIds.length);
+            const [targetId] = activePaymentIds.splice(index, 1);
+            const response = await request(app.getHttpServer())
+              .post(`/api/v1/fees/entries/${targetId}/reversal`)
+              .set(auth(adminToken))
+              .send({ reason: "Property test reversal" });
+            assertInSequence(response.status === 201, { iteration, step, studentId: student.id }, `reversal expected 201, got ${response.status} (${JSON.stringify(response.body)})`);
+          }
+        }
+
+        const ledger = await request(app.getHttpServer())
+          .get(`/api/v1/fees/students/${student.id}/ledger`)
+          .set(auth(adminToken))
+          .query({ pageSize: 100 });
+        assertInSequence(ledger.status === 200, { iteration, studentId: student.id }, `GET ledger expected 200, got ${ledger.status}`);
+
+        const entries = ledger.body.entries.items as ApiLedgerEntry[];
+        assertInSequence(entries.length === steps, { iteration, studentId: student.id }, `expected ${steps} ledger entries, got ${entries.length}`);
+
+        const expectedBalance = independentBalanceFromEntries(entries);
+        assertInSequence(
+          ledger.body.balance.balanceKobo === expectedBalance,
+          { iteration, studentId: student.id },
+          `balance mismatch: API reported ${ledger.body.balance.balanceKobo}, independent oracle computed ${expectedBalance}`,
+        );
+
+        // Every active (unreversed) payment id must still be present and
+        // genuinely un-reversed; every reversed one must show the reversal
+        // on the ORIGINAL entry via reversedByEntryId.
+        const reversalTargets = new Set(entries.filter((e) => e.type === "REVERSAL").map((e) => e.reversesEntryId));
+        for (const entry of entries) {
+          if (entry.type !== "PAYMENT") continue;
+          const expectedReversed = reversalTargets.has(entry.id);
+          const record = entries.find((e) => e.id === entry.id) as ApiLedgerEntry & { reversedByEntryId: string | null };
+          assertInSequence(
+            Boolean(record.reversedByEntryId) === expectedReversed,
+            { iteration, studentId: student.id },
+            `entry ${entry.id}: expected reversedByEntryId ${expectedReversed ? "set" : "null"}, got ${JSON.stringify(record.reversedByEntryId)}`,
+          );
         }
       }
-
-      const ledger = await request(app.getHttpServer())
-        .get(`/api/v1/fees/students/${student.id}/ledger`)
-        .set(auth(adminToken))
-        .query({ pageSize: 100 });
-      assertInSequence(ledger.status === 200, { iteration, studentId: student.id }, `GET ledger expected 200, got ${ledger.status}`);
-
-      const entries = ledger.body.entries.items as ApiLedgerEntry[];
-      assertInSequence(entries.length === steps, { iteration, studentId: student.id }, `expected ${steps} ledger entries, got ${entries.length}`);
-
-      const expectedBalance = independentBalanceFromEntries(entries);
-      assertInSequence(
-        ledger.body.balance.balanceKobo === expectedBalance,
-        { iteration, studentId: student.id },
-        `balance mismatch: API reported ${ledger.body.balance.balanceKobo}, independent oracle computed ${expectedBalance}`,
-      );
-
-      // Every active (unreversed) payment id must still be present and
-      // genuinely un-reversed; every reversed one must show the reversal
-      // on the ORIGINAL entry via reversedByEntryId.
-      const reversalTargets = new Set(entries.filter((e) => e.type === "REVERSAL").map((e) => e.reversesEntryId));
-      for (const entry of entries) {
-        if (entry.type !== "PAYMENT") continue;
-        const expectedReversed = reversalTargets.has(entry.id);
-        const record = entries.find((e) => e.id === entry.id) as ApiLedgerEntry & { reversedByEntryId: string | null };
-        assertInSequence(
-          Boolean(record.reversedByEntryId) === expectedReversed,
-          { iteration, studentId: student.id },
-          `entry ${entry.id}: expected reversedByEntryId ${expectedReversed ? "set" : "null"}, got ${JSON.stringify(record.reversedByEntryId)}`,
-        );
-      }
-    }
-  });
+    },
+    // Explicit, not Jest's default left implicit: measured 626-678ms
+    // across 3 sequential local runs (caffeinate -dims, no concurrent
+    // load) — 5000ms is a round number comfortably over 4x the slowest.
+    5000,
+  );
 });

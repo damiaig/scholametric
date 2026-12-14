@@ -2,25 +2,41 @@
 
 ## Deferred / known issues
 
+- v0.10 step 3a's `Idempotent-Replayed` response header (`POST /fees/students/:id/payments`) is
+  same-origin only right now. If the web app (or any other frontend) ever needs to read it
+  cross-origin, it must be added to the API's CORS `exposedHeaders` list — browsers hide
+  non-simple response headers from cross-origin JS by default otherwise. Not needed today: the
+  web app is served same-origin.
+
 ## 2026-12-14 — a stuck jest process and a rejected hypothesis: NOT two overlapping e2e runs
 While verifying `payments-property.e2e-spec.ts`'s new seeded PRNG (an UNREQUESTED extra check,
 not part of the step 3a deliverable itself — two same-seed runs, then a different-seed run),
-one jest invocation (`PAYMENTS_PROPERTY_SEED=42`) sat at 0% CPU for 28+ minutes with an empty
-output file. `pg_stat_activity` showed ZERO connections to `scholametric_test` at the time —
-not a blocked query, not a lock wait, nothing. This rejects the natural first hypothesis (two
-jest runs overlapped against the same DB, so `global-setup.ts`'s `DROP DATABASE ... WITH
-(FORCE)` blocked on the other's still-open connection): that would show up as a visible
-blocked/blocking session pair in `pg_stat_activity`, and there was none. Checked the actual
-shell history too — every jest invocation in this session ran strictly sequentially (a `for`
-loop and sequential script statements never overlap by construction; no second `npx jest` was
-ever issued while one was still running). Zero DB connections plus 0% CPU matches the
-ALREADY-documented v0.9.1 entry's own signature (OS-level suspension/throttling) exactly, not a
-new concurrency bug. The one same-seed run that DID complete alongside a sibling run that hit
-Jest's own 30s per-test timeout (a different, less severe symptom — a lingering "Jest did not
-exit" warning, not an indefinite hang) produced byte-identical output for as far as the timed-
-out run got, confirming the seeded PRNG itself works correctly regardless. CLAUDE.md §7 item 11
-added regardless, as a cheap general hygiene rule independent of whether it caused this specific
-incident.
+TWO DIFFERENT things happened, run strictly one after another, and must not be conflated:
+
+1. **The first run (default seed, `det-1`) FAILED — this was not a hang.** Jest's own per-test
+   timeout fired: `Exceeded timeout of 30000 ms for a test`, reported as a normal test FAILURE
+   (`✕`, `Test Suites: 1 failed`), after completing only 2 of 20 iterations. Separately, AFTER
+   that failure, the process also printed a lingering "Jest did not exit one second after the
+   test run has completed" warning — an open-handles symptom (some in-flight HTTP/DB call the
+   30s cutoff aborted mid-flight), not the failure itself. The process still exited on its own;
+   the whole run took ~31s total.
+2. **The third run (`PAYMENTS_PROPERTY_SEED=42`) HUNG — this is the real incident.** It sat at
+   0% CPU for 28+ minutes with an empty output file (never got far enough to log even its first
+   line) and had to be killed. `pg_stat_activity` showed ZERO connections to `scholametric_test`
+   at the time — not a blocked query, not a lock wait, nothing. This rejects the natural first
+   hypothesis (two jest runs overlapped against the same DB, so `global-setup.ts`'s `DROP
+   DATABASE ... WITH (FORCE)` blocked on the other's still-open connection): that would show up
+   as a visible blocked/blocking session pair in `pg_stat_activity`, and there was none. Checked
+   the actual shell history too — every jest invocation in this session ran strictly
+   sequentially (a `for` loop and sequential script statements never overlap by construction;
+   no second `npx jest` was ever issued while one was still running). Zero DB connections plus
+   0% CPU for 28+ minutes matches the ALREADY-documented v0.9.1 entry's own signature (OS-level
+   suspension/throttling) exactly, not a new concurrency bug.
+
+The middle run (`det-2`, same default seed as `det-1`) completed normally and, for as far as
+`det-1` got before its timeout, produced byte-identical output — confirming the seeded PRNG
+itself works correctly regardless of either anomaly above. CLAUDE.md §7 item 11 added
+regardless, as a cheap general hygiene rule independent of whether it caused either incident.
 
 ## 2026-12-14 — amount_kobo needs a BIGINT migration once amounts approach the int4 ceiling
 `MAX_PAYMENT_KOBO`/`MAX_REFUND_KOBO` (v0.10 step 3a, `packages/shared/src/fees.ts`) are set to
