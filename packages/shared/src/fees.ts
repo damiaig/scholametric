@@ -142,6 +142,18 @@ export const createAdjustmentSchema = z.object({
 });
 export type CreateAdjustmentInput = z.infer<typeof createAdjustmentSchema>;
 
+// v0.10 step 3a (SPEC_V0.10.md §2/§4) — PAYMENT and REFUND only.
+export type PaymentMethod = "CASH" | "BANK_TRANSFER" | "POS" | "OTHER";
+
+// Chosen the same way MAX_FEE_ITEM_KOBO was: a wide margin under
+// amount_kobo's actual int4 ceiling (2^31-1 kobo, ~₦21.47M) so no single
+// row can approach a DB-level overflow, while comfortably covering a
+// real lump-sum payment or refund. BACKLOG: amounts beyond this (or any
+// future need to get closer to the real ₦21.47M int4 ceiling) need an
+// amount_kobo BIGINT migration — see docs/BACKLOG.md.
+export const MAX_PAYMENT_KOBO = 1_000_000_000;
+export const MAX_REFUND_KOBO = 1_000_000_000;
+
 export interface LedgerEntryRecord {
   id: string;
   type: LedgerEntryType;
@@ -151,10 +163,49 @@ export interface LedgerEntryRecord {
   scheduleItemId: string | null;
   reversesEntryId: string | null;
   reason: string | null;
+  // v0.10 step 3a — PAYMENT and REFUND only.
+  method: PaymentMethod | null;
+  reference: string | null;
+  receiptNumber: number | null;
+  refundNumber: number | null;
   entryDate: string;
   recordedByUserId: string;
   createdAt: string;
+  // Resolved via the reversedByEntry relation — null unless some OTHER
+  // entry reverses this one. Always null on the record returned by the
+  // write that just created it (nothing can reverse an entry before it
+  // exists); populated by GET .../ledger for each row in the page.
+  reversedByEntryId: string | null;
 }
+
+// POST /fees/students/:id/payments — idempotencyKey is required, not
+// optional (Q1/review item 4-5): an optional field is too easy for a
+// future caller to forget, and a double-submitted payment is a real
+// money-duplication risk. reference is required only when method is
+// BANK_TRANSFER or POS (review item 1) — mirrored by the DB CHECK.
+export const createPaymentSchema = z
+  .object({
+    amountKobo: z.number().int().positive().max(MAX_PAYMENT_KOBO, "Amount is too large"),
+    method: z.enum(["CASH", "BANK_TRANSFER", "POS", "OTHER"]),
+    reference: z.string().trim().min(1).max(200).optional(),
+    entryDate: z
+      .string()
+      .regex(/^\d{4}-\d{2}-\d{2}$/, "entryDate must be YYYY-MM-DD")
+      .optional(),
+    idempotencyKey: z.string().uuid(),
+  })
+  .refine((data) => data.method === "CASH" || data.method === "OTHER" || Boolean(data.reference), {
+    message: "reference is required for BANK_TRANSFER and POS payments.",
+    path: ["reference"],
+  });
+export type CreatePaymentInput = z.infer<typeof createPaymentSchema>;
+
+// POST /fees/entries/:id/reversal — no entryDate field: a reversal is
+// always recorded "today" (schoolToday()), never backdated.
+export const reverseEntrySchema = z.object({
+  reason: z.string().trim().min(1, "A reason is required"),
+});
+export type ReverseEntryInput = z.infer<typeof reverseEntrySchema>;
 
 // GET /fees/students/:id/ledger — review item 4: perTerm covers only the
 // terms that have charges; creditKobo is money paid in beyond what any

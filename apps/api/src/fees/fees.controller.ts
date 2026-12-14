@@ -1,4 +1,5 @@
-import { Body, Controller, Get, Param, ParseUUIDPipe, Patch, Post, Query } from "@nestjs/common";
+import { Body, Controller, Get, HttpStatus, Param, ParseUUIDPipe, Patch, Post, Query, Res } from "@nestjs/common";
+import type { Response } from "express";
 import { UserRole } from "@prisma/client";
 import { Roles } from "../common/decorators/roles.decorator";
 import { Audit } from "../common/decorators/audit.decorator";
@@ -12,6 +13,8 @@ import { ListFeeSchedulesQueryDto } from "./dto/list-fee-schedules-query.dto";
 import { ListFeesStudentsQueryDto } from "./dto/list-fees-students-query.dto";
 import { GenerateChargesDto } from "./dto/generate-charges.dto";
 import { CreateAdjustmentDto } from "./dto/create-adjustment.dto";
+import { CreatePaymentDto } from "./dto/create-payment.dto";
+import { ReverseEntryDto } from "./dto/reverse-entry.dto";
 
 // v0.10 step 1/2 (SPEC_V0.10.md §5/§6) — the role matrix for everything
 // built so far: PROPRIETOR/SCHOOL_ADMIN write schedules AND adjustments;
@@ -78,5 +81,44 @@ export class FeesController {
   @Get("students/:id/ledger")
   getLedger(@Param("id", ParseUUIDPipe) id: string, @Query() query: PaginationQueryDto) {
     return this.feesService.getLedger(id, query);
+  }
+
+  // v0.10 step 3a (SPEC_V0.10.md §5's table: Bursar/Admin/Proprietor
+  // record payments) — a replay must answer 200, a real creation 201.
+  // @Res({ passthrough: true }) does NOT work for this: confirmed by
+  // reading @nestjs/core's RouterExecutionContext — with passthrough,
+  // Nest still calls responseController.apply(result, res,
+  // httpStatusCode) afterward, where httpStatusCode was already fixed
+  // at request-dispatch time (getStatusByMethod -> 201 for every POST,
+  // since no @HttpCode() here), and ExpressAdapter#reply() then calls
+  // `response.status(statusCode)` UNCONDITIONALLY, silently overwriting
+  // whatever this handler set. Using full manual mode (@Res() with NO
+  // passthrough) instead sets isResponseHandled = true, which skips
+  // Nest's own apply()/reply() entirely — this handler sends the
+  // response itself. AuditInterceptor is unaffected either way: it
+  // reads the handler's RETURN value directly from the Observable
+  // chain, independent of how (or whether) Nest itself sends the HTTP
+  // response — so `return record` below still drives the audit write
+  // (or SKIP_AUDIT no-op) exactly as it would under passthrough.
+  @Roles(UserRole.PROPRIETOR, UserRole.SCHOOL_ADMIN, UserRole.BURSAR)
+  @Audit("ledgerEntry", "payment")
+  @Post("students/:id/payments")
+  async createPayment(
+    @Param("id", ParseUUIDPipe) id: string,
+    @Body() dto: CreatePaymentDto,
+    @CurrentUser() user: AuthenticatedUser,
+    @Res() res: Response,
+  ) {
+    const { record, replayed } = await this.feesService.createPayment(id, dto, user);
+    res.status(replayed ? HttpStatus.OK : HttpStatus.CREATED).json(record);
+    return record;
+  }
+
+  // §5's table: reversals are Admin/Proprietor only, never Bursar.
+  @Roles(UserRole.PROPRIETOR, UserRole.SCHOOL_ADMIN)
+  @Audit("ledgerEntry", "reversal")
+  @Post("entries/:id/reversal")
+  reverseEntry(@Param("id", ParseUUIDPipe) id: string, @Body() dto: ReverseEntryDto, @CurrentUser() user: AuthenticatedUser) {
+    return this.feesService.reverseEntry(id, dto, user);
   }
 }

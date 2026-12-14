@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { INestApplication } from "@nestjs/common";
 import request from "supertest";
 import { createTestApp } from "./utils/create-test-app";
@@ -73,6 +74,9 @@ describe("BURSAR negative sweep (e2e) — SPEC_V0.10.md §5", () => {
     { method: "patch", path: `/api/v1/fees/schedules/${FAKE_ID}`, body: {} },
     // v0.10 step 2 — §5's table: adjustments are Admin/Proprietor only.
     { method: "post", path: `/api/v1/fees/students/${FAKE_ID}/adjustments`, body: {} },
+    // v0.10 step 3a — §5's table: reversals are Admin/Proprietor only,
+    // never Bursar.
+    { method: "post", path: `/api/v1/fees/entries/${FAKE_ID}/reversal`, body: {} },
   ];
 
   it.each(WRITE_ROUTES)("$method $path is 403 for a BURSAR token", async ({ method, path, body }) => {
@@ -194,6 +198,8 @@ describe("BURSAR negative sweep (e2e) — SPEC_V0.10.md §5", () => {
     { method: "post", path: "/api/v1/fees/schedules" },
     { method: "patch", path: `/api/v1/fees/schedules/${FAKE_ID}` },
     { method: "post", path: `/api/v1/fees/students/${FAKE_ID}/adjustments` },
+    // v0.10 step 3a — reversals are Admin/Proprietor only, never Bursar.
+    { method: "post", path: `/api/v1/fees/entries/${FAKE_ID}/reversal` },
   ];
 
   it.each(FEES_ADMIN_ONLY_WRITE_ROUTES)(
@@ -212,5 +218,21 @@ describe("BURSAR negative sweep (e2e) — SPEC_V0.10.md §5", () => {
   it.each(FEES_BURSAR_READABLE_ROUTES)("fees module: GET %s is 200 for a BURSAR token", async (path) => {
     const response = await request(app.getHttpServer()).get(path).set(auth(bursarToken));
     expect(response.status).toBe(200);
+  });
+
+  // v0.10 step 3a — the Bursar-allowed payment route. NOT added to
+  // ALLOW_ROUTES above: that list only ever feeds discoverGetPaths' GET
+  // sweep, and this route is a POST, so it structurally cannot appear
+  // there. This is the write-route equivalent of FEES_BURSAR_READABLE_ROUTES
+  // just above — a 404 for a nonexistent student id proves the @Roles()
+  // gate let a BURSAR token THROUGH to FeesService (a 403 would mean the
+  // gate rejected it before the student lookup ever ran), without this
+  // sweep file creating a real payment row as a side effect.
+  it("fees module: POST /fees/students/:id/payments is NOT 403 for a BURSAR token (404 for a nonexistent id proves the role gate passed)", async () => {
+    const response = await request(app.getHttpServer())
+      .post(`/api/v1/fees/students/${FAKE_ID}/payments`)
+      .set(auth(bursarToken))
+      .send({ amountKobo: 1_00, method: "CASH", idempotencyKey: randomUUID() });
+    expect(response.status).toBe(404);
   });
 });

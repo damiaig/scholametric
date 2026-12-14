@@ -9505,3 +9505,83 @@ exactly the two seeded Sunrise JSS 1 rows and nothing else, anywhere — proved 
 planting a deliberate leak (confirmed it fails the run, exit code 1, before reverting). See
 CLAUDE.md §7 items 9-10 for the standing fixture rule and the fresh-jest-cache PROVE step this
 incident added to the DoD.
+
+## 2026-12-14 — v0.10 step 3a: payments, receipt numbering, reversal (PAYMENT/ADJUSTMENT only)
+Ledger gains `method`, `reference`, `receipt_number`, `refund_number`, `idempotency_key`
+(schema.prisma + a hand-appended extension of `ledger_entries_type_shape_chk`, same migration
+as Step 2's), plus `receipt_counters` (one row per school, `last_number`/`last_refund_number`).
+`POST /fees/students/:id/payments` (Bursar/Admin/Proprietor) and `POST /fees/entries/:id/
+reversal` (Admin/Proprietor; whitelists PAYMENT/ADJUSTMENT only — REFUND is Step 3b).
+
+**`prisma migrate dev --create-only` hit the same documented false positive again** (CLAUDE.md
+§5's running list): it proposed `DROP INDEX` for both of `students`' hand-added trigram indexes,
+which it never tracks because they're not expressible in the DSL. Both lines were stripped
+before the migration was ever applied — confirmed intact afterward via `pg_indexes`. Verified
+this time (unlike Step 2's, written entirely by hand while Docker was down): `prisma migrate
+diff --from-migrations ./prisma/migrations --to-url <dev-db> --shadow-database-url <throwaway>`
+reported "No difference detected", and `migrate deploy` applied the full 22-migration history
+cleanly to a brand-new empty database.
+
+**A real bug, found by the first e2e run, not by review**: the receipt-counter's atomic
+`INSERT ... ON CONFLICT DO UPDATE ... RETURNING` omitted `updated_at` on the INSERT branch (only
+set on the UPDATE branch) — Prisma's `@updatedAt` is a client-side behavior on generated
+create/update calls, not a column default, so a raw SQL insert that never got routed through
+the generated client needed it explicit. Surfaced immediately as a `23502` NOT NULL violation on
+the very first payment attempt; fixed by adding `updated_at` to the INSERT's own column list.
+
+**Idempotency design** (double-click guard, SPEC_V0.10.md §2's real money-duplication risk):
+`idempotencyKey` is a required UUID on `POST .../payments` (shared column/index with Step 3b's
+refund endpoint — the replay comparison checks entry `type` too, so a key reused across the two
+endpoints is a conflict, not a false replay). Two layers: a cheap in-transaction pre-check right
+after the per-student lock (serializes two requests for the SAME student, since they share that
+lock), and a partial unique index on `(school_id, idempotency_key)` as the actual backstop for
+the same key reused across two DIFFERENT students (different locks, never serialized against
+each other). A `P2002` from the index is re-resolved by a fresh query, never inside the
+now-aborted transaction — Postgres refuses any further command on a transaction that has already
+thrown. A replay is tagged via a new `SKIP_AUDIT` symbol (`audit.decorator.ts`) that
+`AuditInterceptor` checks before writing; a `Symbol`-keyed property is invisible to
+`JSON.stringify`/`res.json` by the language's own spec (confirmed with a one-line Node repro
+before relying on it), so the client never sees the tag but the interceptor can still read it
+pre-serialization.
+
+**`@Res({ passthrough: true })` cannot set a conditional HTTP status (201 vs 200 replay) —
+confirmed by reading `@nestjs/core`'s own source, not assumed from docs.** `RouterExecutionContext`
+always computes `httpStatusCode` up front (from `@HttpCode()` or `getStatusByMethod` — 201 for
+every POST with neither), and `ExpressAdapter#reply()` calls `response.status(statusCode)`
+UNCONDITIONALLY whenever that value is set, silently overwriting anything the handler set on
+`res` earlier in passthrough mode. Fixed by using full manual `@Res()` (no `passthrough`), which
+sets Nest's own `isResponseHandled = true` and skips `reply()` entirely — the handler sends the
+response itself (`res.status(...).json(record)`), while still `return`ing the record so
+`AuditInterceptor` (which reads the handler's return value directly off the Observable chain,
+independent of how — or whether — Nest itself sends the HTTP response) behaves identically to
+every other route.
+
+**Mutation-check findings, instrumented, not assumed** (CLAUDE.md §7 item 8; full table in the
+PR description). Removing the receipt-counter advisory lock, and separately the reversal's
+student lock, left their respective concurrency tests passing every time across 5 reruns each —
+both are caught by a DB-level mechanism (`receipt_counters`' atomic upsert; Step 2's pre-existing
+flat unique index on `reverses_entry_id`) that doesn't depend on the lock at all. Removing the
+partial `idempotency_key` index for the "two DIFFERENT students, same key" race was the one case
+that actually mattered: `console.error`-timestamped tracing showed both requests' in-lock
+pre-checks reading "not found" within ~15ms of each other, before either had committed — both
+then inserted, producing two rows under one key. Deterministic reruns of the SAME mutated code
+gave 2 failures in 5 attempts, not 5/5 — a genuinely racy, not a reliably-failing, test; reported
+as such rather than overclaiming a clean fail. All mutations reverted and reconfirmed (typecheck
+clean, 151/151 fees tests green) before committing.
+
+**Removing the service-level reversal type whitelist still gets rejected by the DB trigger**
+(review item 4's defense-in-depth proof) — but the HTTP contract degrades from a clean `400` to
+a raw, untranslated `500` (`throwIfUniqueConstraint` only catches `P2002`; the trigger's
+`RAISE EXCEPTION` is a different, uncaught error code). The service-level check stays required
+for the HTTP contract even though the DB backstop alone prevents the actual bad write.
+
+**Review item 1 resolved**: `reference` is required on a PAYMENT only when `method` is
+`BANK_TRANSFER` or `POS` (optional for `CASH`/`OTHER`, since a cash desk payment often has no
+bank reference); always required on a REFUND (Step 3b). Mirrored exactly between
+`CreatePaymentDto`'s `@ValidateIf` and the DB `CHECK`.
+
+**Review item 7 resolved**: `createPayment`'s student lookup deliberately mirrors `getLedger`'s
+(no `deletedAt`/`status` filter), not `createAdjustment`'s (`deletedAt: null`) or
+`generateChargesForOneStudent`'s (ACTIVE-only) — a payment settles money already owed, which
+outlives the student's active enrollment (SPEC_V0.10.md §5's "student leaving" rule). Tested
+directly against a WITHDRAWN student and a soft-deleted one.

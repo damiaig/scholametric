@@ -4,7 +4,7 @@ import { Observable } from "rxjs";
 import { concatMap } from "rxjs/operators";
 import type { Request } from "express";
 import { PrismaService } from "../../prisma/prisma.service";
-import { AUDIT_KEY, AuditMetadata } from "../decorators/audit.decorator";
+import { AUDIT_KEY, AuditMetadata, SKIP_AUDIT } from "../decorators/audit.decorator";
 import type { AuthenticatedUser } from "../types/authenticated-user";
 
 interface AuthenticatedRequest extends Request {
@@ -38,6 +38,11 @@ export class AuditInterceptor implements NestInterceptor {
 
     return next.handle().pipe(
       concatMap(async (response: unknown) => {
+        // v0.10 step 3a — an idempotent replay (see audit.decorator.ts's
+        // SKIP_AUDIT) carries no new state change; skip the write.
+        if ((response as Record<symbol, unknown> | undefined)?.[SKIP_AUDIT] === true) {
+          return response;
+        }
         const entityId = (response as { id?: string } | undefined)?.id;
         if (entityId) {
           await this.prisma.auditLog.create({
