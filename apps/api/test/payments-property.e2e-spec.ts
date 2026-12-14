@@ -15,7 +15,34 @@ import { PrismaService } from "../src/prisma/prisma.service";
 // proves the whole stack — HTTP, DTO validation, the locked transaction,
 // the DB CHECK/trigger, the aggregate SQL, and the pure function — agrees
 // with a correctness oracle that shares no code with any of them.
-describe("property (e2e): random payment/reversal sequences via the real API — SPEC_V0.10.md §4/§8", () => {
+//
+// review round 3 — Math.random() made a failure irreproducible: the exact
+// sequence that found a bug could never be replayed. Seeded with a tiny
+// mulberry32 PRNG instead, from PAYMENTS_PROPERTY_SEED (falls back to a
+// fixed default, logged either way) — every assertion inside the random
+// walk reports the seed plus enough state to replay it exactly.
+
+function mulberry32(seed: number): () => number {
+  let t = seed >>> 0;
+  return () => {
+    t = (t + 0x6d2b79f5) >>> 0;
+    let r = Math.imul(t ^ (t >>> 15), 1 | t);
+    r = (r + Math.imul(r ^ (r >>> 7), 61 | r)) ^ r;
+    return ((r ^ (r >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const DEFAULT_SEED = 20261214;
+const envSeed = process.env.PAYMENTS_PROPERTY_SEED;
+const SEED = envSeed !== undefined ? Number(envSeed) : DEFAULT_SEED;
+if (!Number.isFinite(SEED)) {
+  throw new Error(`PAYMENTS_PROPERTY_SEED must be a finite number, got: ${JSON.stringify(envSeed)}`);
+}
+// eslint-disable-next-line no-console
+console.log(`[payments-property] seed=${SEED} (rerun with PAYMENTS_PROPERTY_SEED=${SEED} to reproduce exactly; override to try a different sequence)`);
+const random = mulberry32(SEED);
+
+describe(`property (e2e): random payment/reversal sequences via the real API — SPEC_V0.10.md §4/§8 (seed=${SEED})`, () => {
   let app: INestApplication;
   let prisma: PrismaService;
   let adminToken: string;
@@ -47,6 +74,20 @@ describe("property (e2e): random payment/reversal sequences via the real API —
       }
     }
     return balance;
+  }
+
+  // review round 3 — a thin wrapper, not expect(), specifically so every
+  // failure message carries the seed and enough state (iteration, step,
+  // student id) to reproduce the exact sequence that failed. Used only
+  // inside the randomized loop below; ordinary expect() still covers the
+  // fixed setup/teardown assertions, where no seed context applies.
+  function assertInSequence(condition: boolean, context: { iteration: number; step?: number; studentId?: string }, message: string): void {
+    if (!condition) {
+      const ctx = [`seed=${SEED}`, `iteration=${context.iteration}`, context.step !== undefined ? `step=${context.step}` : null, context.studentId ? `studentId=${context.studentId}` : null]
+        .filter(Boolean)
+        .join(", ");
+      throw new Error(`${message} [${ctx}] — rerun with PAYMENTS_PROPERTY_SEED=${SEED} to reproduce exactly.`);
+    }
   }
 
   beforeAll(async () => {
@@ -89,26 +130,26 @@ describe("property (e2e): random payment/reversal sequences via the real API —
     for (let iteration = 0; iteration < 20; iteration++) {
       const student = await createScratchStudent();
       const activePaymentIds: string[] = [];
-      const steps = 3 + Math.floor(Math.random() * 6);
+      const steps = 3 + Math.floor(random() * 6);
 
       for (let step = 0; step < steps; step++) {
-        const roll = Math.random();
+        const roll = random();
         if (roll < 0.65 || activePaymentIds.length === 0) {
-          const amountKobo = 100_00 + Math.floor(Math.random() * 10_000_00);
+          const amountKobo = 100_00 + Math.floor(random() * 10_000_00);
           const response = await request(app.getHttpServer())
             .post(`/api/v1/fees/students/${student.id}/payments`)
             .set(auth(adminToken))
             .send({ amountKobo, method: "CASH", idempotencyKey: randomUUID() });
-          expect(response.status).toBe(201);
+          assertInSequence(response.status === 201, { iteration, step, studentId: student.id }, `payment creation expected 201, got ${response.status} (${JSON.stringify(response.body)})`);
           activePaymentIds.push(response.body.id);
         } else {
-          const index = Math.floor(Math.random() * activePaymentIds.length);
+          const index = Math.floor(random() * activePaymentIds.length);
           const [targetId] = activePaymentIds.splice(index, 1);
           const response = await request(app.getHttpServer())
             .post(`/api/v1/fees/entries/${targetId}/reversal`)
             .set(auth(adminToken))
             .send({ reason: "Property test reversal" });
-          expect(response.status).toBe(201);
+          assertInSequence(response.status === 201, { iteration, step, studentId: student.id }, `reversal expected 201, got ${response.status} (${JSON.stringify(response.body)})`);
         }
       }
 
@@ -116,13 +157,17 @@ describe("property (e2e): random payment/reversal sequences via the real API —
         .get(`/api/v1/fees/students/${student.id}/ledger`)
         .set(auth(adminToken))
         .query({ pageSize: 100 });
-      expect(ledger.status).toBe(200);
+      assertInSequence(ledger.status === 200, { iteration, studentId: student.id }, `GET ledger expected 200, got ${ledger.status}`);
 
       const entries = ledger.body.entries.items as ApiLedgerEntry[];
-      expect(entries.length).toBe(steps);
+      assertInSequence(entries.length === steps, { iteration, studentId: student.id }, `expected ${steps} ledger entries, got ${entries.length}`);
 
       const expectedBalance = independentBalanceFromEntries(entries);
-      expect(ledger.body.balance.balanceKobo).toBe(expectedBalance);
+      assertInSequence(
+        ledger.body.balance.balanceKobo === expectedBalance,
+        { iteration, studentId: student.id },
+        `balance mismatch: API reported ${ledger.body.balance.balanceKobo}, independent oracle computed ${expectedBalance}`,
+      );
 
       // Every active (unreversed) payment id must still be present and
       // genuinely un-reversed; every reversed one must show the reversal
@@ -132,7 +177,11 @@ describe("property (e2e): random payment/reversal sequences via the real API —
         if (entry.type !== "PAYMENT") continue;
         const expectedReversed = reversalTargets.has(entry.id);
         const record = entries.find((e) => e.id === entry.id) as ApiLedgerEntry & { reversedByEntryId: string | null };
-        expect(Boolean(record.reversedByEntryId)).toBe(expectedReversed);
+        assertInSequence(
+          Boolean(record.reversedByEntryId) === expectedReversed,
+          { iteration, studentId: student.id },
+          `entry ${entry.id}: expected reversedByEntryId ${expectedReversed ? "set" : "null"}, got ${JSON.stringify(record.reversedByEntryId)}`,
+        );
       }
     }
   });

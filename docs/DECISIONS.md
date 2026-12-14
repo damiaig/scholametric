@@ -9628,3 +9628,57 @@ number and collided with each other's own leftover row. Fixed with a plain per-f
 counter instead of a derived offset. Mutation-checked: commenting out the P2002 catch entirely
 makes both new deterministic tests fail with a raw 500 (the error propagates unhandled), exactly
 as the two timing-dependent tests already implied but couldn't prove on every single run.
+
+## 2026-12-14 — v0.10 step 3a, third review round: a real validation gap, and an ordering bug in round 1's own @Res() fix
+Two required changes:
+
+**`@ValidateIf(false)` skips every decorator after it, not just the "required" ones.**
+`CreatePaymentDto.reference`'s original shape (`@ValidateIf(isBankOrPos)` guarding
+`@IsString`/`@MinLength`/`@MaxLength`) left a CASH/OTHER reference completely unvalidated
+whenever the guard was false — contrary to its own comment, which claimed a value sent anyway
+was "still validated if present." A blank/whitespace CASH reference would reach the service as
+non-null whitespace, violate the DB CHECK's `length(btrim(reference)) > 0` clause, and surface
+as an uncaught, untranslated 500 — not the clean 400 the comment implied. A non-string or
+over-length CASH/OTHER reference had the identical gap. Fixed with one custom constraint
+(`PaymentReferenceShapeConstraint`, same precedent as `generate-charges.dto.ts`'s
+`ExactlyOneOfClassArmOrStudentConstraint` — a rule no single decorator chain can express),
+encoding the full rule once: absent/blank is valid only when `method` doesn't require a
+reference; a non-string present value is always invalid; a non-blank value over 200 characters
+is always invalid regardless of method. `packages/shared`'s `createPaymentSchema` had the
+mirror-image bug from a different cause: `z.string().trim().min(1).max(200).optional()` —
+`.optional()` only permits the KEY to be absent, not an empty string once present, so it
+rejected `""` for every method including CASH/OTHER, where it should mean "no reference given."
+Fixed with the same transform-then-conditionally-require shape as the DTO. Mutation-checked:
+removing just the blank-to-`undefined` `@Transform` step (keeping the constraint itself intact)
+reproduces the predicted raw 500 on a blank CASH reference exactly, confirming the normalization
+step — not the constraint — is what turns that case into a clean 201.
+
+**Round 1's `@Res()` fix for the replay status code introduced a real audit-ordering bug.**
+Round 1 used full manual `@Res()` (no `passthrough`) specifically so a replay could answer `200`
+instead of `201`, reasoning (confirmed against `@nestjs/core`'s source) that `isResponseHandled`
+staying `false` under `passthrough` would let Nest's own `reply()` silently overwrite a manually
+set status. That reasoning about the status code was correct — but it missed a second
+consequence of the same mechanism: full manual mode means the handler's own
+`res.status(...).json(record)` call sends the response to the client SYNCHRONOUSLY, as part of
+the controller method's own execution, which completes and returns a value to `next.handle()`
+**before** `AuditInterceptor`'s `concatMap` (which `await`s `this.prisma.auditLog.create(...)`)
+ever runs against it. The audit write and the HTTP response had no guaranteed ordering — a test
+asserting "the audit row exists right after getting the response" was racing the
+still-in-flight audit write against a response the client may already have received, and could
+only be made reliably green with polling. Round 1's own comment claimed "AuditInterceptor is
+unaffected either way... so `return record` still drives the audit write... exactly as it would
+under passthrough" — true that the interceptor still runs and still writes the row, false that
+the ORDER relative to the client-visible response is the same.
+
+Fixed by changing the contract instead of the transport mechanism: a replay now answers `201`
+too (nothing conditional left to set on the status), signaled instead by a response header,
+`Idempotent-Replayed: true`, set via `res.setHeader(...)` under ordinary
+`@Res({ passthrough: true })`. This restores the correct ordering: `isResponseHandled` stays
+`false`, so Nest's own `reply()` (confirmed via `RouterExecutionContext.createHandleResponseFn`)
+is what sends the response, and `reply()` only runs after the full interceptor chain — including
+the audit write — has resolved. A header set on `res` earlier survives untouched, since
+`ExpressAdapter#reply()` only ever calls `response.status(...)` and `.json(...)`, never anything
+that clears a header. The existing audit-count-right-after-the-response assertions needed no
+polling before this fix either, by the way — they were just quietly relying on undefined
+ordering that happened to resolve fast enough locally every time it was run; this is now a
+guarantee, not a coincidence of timing.

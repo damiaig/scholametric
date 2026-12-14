@@ -2,6 +2,26 @@
 
 ## Deferred / known issues
 
+## 2026-12-14 — a stuck jest process and a rejected hypothesis: NOT two overlapping e2e runs
+While verifying `payments-property.e2e-spec.ts`'s new seeded PRNG (an UNREQUESTED extra check,
+not part of the step 3a deliverable itself — two same-seed runs, then a different-seed run),
+one jest invocation (`PAYMENTS_PROPERTY_SEED=42`) sat at 0% CPU for 28+ minutes with an empty
+output file. `pg_stat_activity` showed ZERO connections to `scholametric_test` at the time —
+not a blocked query, not a lock wait, nothing. This rejects the natural first hypothesis (two
+jest runs overlapped against the same DB, so `global-setup.ts`'s `DROP DATABASE ... WITH
+(FORCE)` blocked on the other's still-open connection): that would show up as a visible
+blocked/blocking session pair in `pg_stat_activity`, and there was none. Checked the actual
+shell history too — every jest invocation in this session ran strictly sequentially (a `for`
+loop and sequential script statements never overlap by construction; no second `npx jest` was
+ever issued while one was still running). Zero DB connections plus 0% CPU matches the
+ALREADY-documented v0.9.1 entry's own signature (OS-level suspension/throttling) exactly, not a
+new concurrency bug. The one same-seed run that DID complete alongside a sibling run that hit
+Jest's own 30s per-test timeout (a different, less severe symptom — a lingering "Jest did not
+exit" warning, not an indefinite hang) produced byte-identical output for as far as the timed-
+out run got, confirming the seeded PRNG itself works correctly regardless. CLAUDE.md §7 item 11
+added regardless, as a cheap general hygiene rule independent of whether it caused this specific
+incident.
+
 ## 2026-12-14 — amount_kobo needs a BIGINT migration once amounts approach the int4 ceiling
 `MAX_PAYMENT_KOBO`/`MAX_REFUND_KOBO` (v0.10 step 3a, `packages/shared/src/fees.ts`) are set to
 1,000,000,000 kobo (₦10,000,000) — a wide margin under `ledger_entries.amount_kobo`'s actual

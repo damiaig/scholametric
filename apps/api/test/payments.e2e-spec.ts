@@ -139,6 +139,69 @@ describe("POST /fees/students/:id/payments (e2e) — SPEC_V0.10.md §2/§4/§5",
     }
   });
 
+  // review round 3 — the fuller reference-shape matrix: review item 1's
+  // fix (PaymentReferenceShapeConstraint) is a single rule covering
+  // "absent", "blank", "wrong type", and "too long", conditioned on
+  // method — these are the cases the original @ValidateIf-guarded chain
+  // silently let through for CASH/OTHER (mutation-checked below).
+  describe("review round 3 — the fuller reference-shape matrix", () => {
+    it("CASH with a whitespace-only reference — 201, reference stored as null", async () => {
+      const student = await createScratchStudent();
+      const response = await request(app.getHttpServer())
+        .post(`/api/v1/fees/students/${student.id}/payments`)
+        .set(auth(sunriseAdminToken))
+        .send({ amountKobo: 1_00, method: "CASH", reference: "   ", idempotencyKey: randomUUID() });
+      expect(response.status).toBe(201);
+      expect(response.body.reference).toBeNull();
+    });
+
+    it("CASH with a 201-character reference — 400", async () => {
+      const student = await createScratchStudent();
+      const response = await request(app.getHttpServer())
+        .post(`/api/v1/fees/students/${student.id}/payments`)
+        .set(auth(sunriseAdminToken))
+        .send({ amountKobo: 1_00, method: "CASH", reference: "x".repeat(201), idempotencyKey: randomUUID() });
+      expect(response.status).toBe(400);
+    });
+
+    it("CASH with a reference sent as a number — 400", async () => {
+      const student = await createScratchStudent();
+      const response = await request(app.getHttpServer())
+        .post(`/api/v1/fees/students/${student.id}/payments`)
+        .set(auth(sunriseAdminToken))
+        .send({ amountKobo: 1_00, method: "CASH", reference: 12345, idempotencyKey: randomUUID() });
+      expect(response.status).toBe(400);
+    });
+
+    it("OTHER with a valid reference — 201, stored trimmed", async () => {
+      const student = await createScratchStudent();
+      const response = await request(app.getHttpServer())
+        .post(`/api/v1/fees/students/${student.id}/payments`)
+        .set(auth(sunriseAdminToken))
+        .send({ amountKobo: 1_00, method: "OTHER", reference: "  Cheque #42  ", idempotencyKey: randomUUID() });
+      expect(response.status).toBe(201);
+      expect(response.body.reference).toBe("Cheque #42");
+    });
+
+    it("BANK_TRANSFER with a whitespace-only reference — 400", async () => {
+      const student = await createScratchStudent();
+      const response = await request(app.getHttpServer())
+        .post(`/api/v1/fees/students/${student.id}/payments`)
+        .set(auth(sunriseAdminToken))
+        .send({ amountKobo: 1_00, method: "BANK_TRANSFER", reference: "   ", idempotencyKey: randomUUID() });
+      expect(response.status).toBe(400);
+    });
+
+    it("POS with a 201-character reference — 400", async () => {
+      const student = await createScratchStudent();
+      const response = await request(app.getHttpServer())
+        .post(`/api/v1/fees/students/${student.id}/payments`)
+        .set(auth(sunriseAdminToken))
+        .send({ amountKobo: 1_00, method: "POS", reference: "x".repeat(201), idempotencyKey: randomUUID() });
+      expect(response.status).toBe(400);
+    });
+  });
+
   it("400s a non-positive amount", async () => {
     const student = await createScratchStudent();
     const response = await request(app.getHttpServer())
@@ -262,13 +325,14 @@ describe("POST /fees/students/:id/payments (e2e) — SPEC_V0.10.md §2/§4/§5",
 
   // Q1 / review items 4-5 — the double-click guard.
   describe("idempotency — the double-click guard", () => {
-    it("the SAME key with the SAME body, called twice sequentially: first 201, second 200 replay of the identical record, and writes no second audit_logs row", async () => {
+    it("the SAME key with the SAME body, called twice sequentially: both 201, the replay carries Idempotent-Replayed and writes no second audit_logs row", async () => {
       const student = await createScratchStudent();
       const key = randomUUID();
       const body = { amountKobo: 3_000_00, method: "CASH" as const, idempotencyKey: key };
 
       const first = await request(app.getHttpServer()).post(`/api/v1/fees/students/${student.id}/payments`).set(auth(sunriseAdminToken)).send(body);
       expect(first.status).toBe(201);
+      expect(first.headers["idempotent-replayed"]).toBeUndefined();
 
       const auditRowsAfterFirst = await prisma.auditLog.count({
         where: { schoolId: sunriseId, entityType: "ledgerEntry", action: "ledgerEntry.payment", entityId: first.body.id },
@@ -276,7 +340,8 @@ describe("POST /fees/students/:id/payments (e2e) — SPEC_V0.10.md §2/§4/§5",
       expect(auditRowsAfterFirst).toBe(1);
 
       const second = await request(app.getHttpServer()).post(`/api/v1/fees/students/${student.id}/payments`).set(auth(sunriseAdminToken)).send(body);
-      expect(second.status).toBe(200);
+      expect(second.status).toBe(201);
+      expect(second.headers["idempotent-replayed"]).toBe("true");
       expect(second.body.id).toBe(first.body.id);
       expect(second.body.receiptNumber).toBe(first.body.receiptNumber);
 
@@ -322,9 +387,11 @@ describe("POST /fees/students/:id/payments (e2e) — SPEC_V0.10.md §2/§4/§5",
         request(app.getHttpServer()).post(`/api/v1/fees/students/${student.id}/payments`).set(auth(sunriseAdminToken)).send(body),
       ]);
 
-      const statuses = [first.status, second.status].sort();
-      expect(statuses).toEqual([200, 201]);
+      expect([first.status, second.status]).toEqual([201, 201]);
       expect(first.body.id).toBe(second.body.id);
+      // Exactly one of the two carries the replay header — whichever lost the race.
+      const replayedFlags = [first.headers["idempotent-replayed"], second.headers["idempotent-replayed"]];
+      expect(replayedFlags.filter((flag) => flag === "true")).toHaveLength(1);
 
       const paymentCount = await prisma.ledgerEntry.count({ where: { studentId: student.id, type: "PAYMENT" } });
       expect(paymentCount).toBe(1);
@@ -391,7 +458,7 @@ describe("POST /fees/students/:id/payments (e2e) — SPEC_V0.10.md §2/§4/§5",
         return rows[0]?.last_number ?? 0;
       }
 
-      it("matching body: replays 200 with the winning row, and consumes no extra receipt number", async () => {
+      it("matching body: replays 201 (with Idempotent-Replayed) carrying the winning row, and consumes no extra receipt number", async () => {
         const student = await createScratchStudent();
         const key = randomUUID();
         const body = { amountKobo: 321_00, method: "CASH" as const, reference: undefined, entryDate: schoolToday() };
@@ -421,7 +488,8 @@ describe("POST /fees/students/:id/payments (e2e) — SPEC_V0.10.md §2/§4/§5",
           .set(auth(sunriseAdminToken))
           .send({ amountKobo: body.amountKobo, method: body.method, entryDate: body.entryDate, idempotencyKey: key });
 
-        expect(response.status).toBe(200);
+        expect(response.status).toBe(201);
+        expect(response.headers["idempotent-replayed"]).toBe("true");
         expect(response.body.receiptNumber).toBe(winningReceiptNumber);
 
         const after = await getLastNumber();

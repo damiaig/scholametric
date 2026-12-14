@@ -3216,28 +3216,36 @@ idempotencyKey }`.
   tracked in `docs/BACKLOG.md`).
 - `method`: `"CASH" | "BANK_TRANSFER" | "POS" | "OTHER"`.
 - `reference`: required (non-blank after trimming) only when `method` is
-  `BANK_TRANSFER` or `POS`; optional for `CASH`/`OTHER`. Mirrored exactly by a DB
-  `CHECK`, not just the DTO.
+  `BANK_TRANSFER` or `POS`; optional for `CASH`/`OTHER`. Blank/whitespace-only
+  normalizes to absent either way; a non-string value or one over 200 characters
+  (after trimming) is `400` regardless of `method`. Mirrored exactly by a DB `CHECK`,
+  not just the DTO.
 - `entryDate`: optional, defaults to `schoolToday()`; `400` if it's in the future or not
   a date-only (`YYYY-MM-DD`) string.
 - `idempotencyKey`: **required** UUID, not optional — the double-click guard. See below.
 
-**Response**: `201` (a new payment) or `200` (an idempotent replay — see below) with the
-created/existing `LedgerEntryRecord`, now carrying a `receiptNumber` (sequential per
-school, gap-free for every payment that actually commits). `400` on validation failure
-or a future `entryDate`. `404` if the student doesn't exist in this school (cross-tenant
-included) — **recordable regardless of the student's status or `deletedAt`**, mirroring
-`GET .../ledger`'s own lookup, not `POST .../adjustments`'s ACTIVE-only one: a payment
-settles money already owed, which outlives the student's active enrollment
-(SPEC_V0.10.md §5's "student leaving" rule). Writes an `audit_logs` row
-(`"ledgerEntry"`/`"payment"`) — **except** on a replay, which writes none (nothing new
-happened).
+**Response**: always `201` with the created/existing `LedgerEntryRecord`, now carrying a
+`receiptNumber` (sequential per school, gap-free for every payment that actually
+commits). An idempotent replay (see below) is signaled by the response header
+`Idempotent-Replayed: true` instead of a different status code — a real creation never
+carries this header. (Review round 3 contract change: replay used to answer `200`; see
+`docs/DECISIONS.md` for why that broke the audit-write-before-response ordering
+guarantee and was reverted.) `400` on validation failure or a future `entryDate`. `404`
+if the student doesn't exist in this school (cross-tenant included) — **recordable
+regardless of the student's status or `deletedAt`**, mirroring `GET .../ledger`'s own
+lookup, not `POST .../adjustments`'s ACTIVE-only one: a payment settles money already
+owed, which outlives the student's active enrollment (SPEC_V0.10.md §5's "student
+leaving" rule). Writes an `audit_logs` row (`"ledgerEntry"`/`"payment"`) — **except** on
+a replay, which writes none (nothing new happened) — and that write is guaranteed to
+have already happened by the time the response reaches the client (see `docs/
+DECISIONS.md`).
 
 **Idempotency**: sending the identical `idempotencyKey` twice (same student, amount,
 method, reference, entryDate, and entry type — the key's uniqueness is per-school, not
 per-endpoint, so it is shared with Step 3b's refund endpoint) returns the **same**
-record both times, `201` then `200`, never a second row. Sending the same key with a
-**different** body is `409`. Protected two ways: a cheap in-transaction pre-check (right
+record both times, `201` both times, the second carrying `Idempotent-Replayed: true`,
+never a second row. Sending the same key with a **different** body is `409`. Protected
+two ways: a cheap in-transaction pre-check (right
 after the per-student advisory lock, before the receipt-counter lock), which alone
 serializes two requests for the *same* student; and a partial unique index on
 `(school_id, idempotency_key)`, which is the actual backstop for the same key reused

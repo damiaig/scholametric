@@ -183,18 +183,35 @@ export interface LedgerEntryRecord {
 // future caller to forget, and a double-submitted payment is a real
 // money-duplication risk. reference is required only when method is
 // BANK_TRANSFER or POS (review item 1) — mirrored by the DB CHECK.
+// review round 3 — matches CreatePaymentDto's own PaymentReferenceShapeConstraint
+// exactly: blank/whitespace-only normalizes to undefined (NOT rejected by
+// .min(1) the way `z.string().trim().min(1).max(200).optional()` used to —
+// .optional() only allows the key to be ABSENT, not an empty string once
+// present, so that shape rejected "" for every method including CASH/OTHER,
+// where it should be accepted as "no reference given"); a real value is
+// capped at 200 chars after trimming; required only for BANK_TRANSFER/POS.
 export const createPaymentSchema = z
   .object({
     amountKobo: z.number().int().positive().max(MAX_PAYMENT_KOBO, "Amount is too large"),
     method: z.enum(["CASH", "BANK_TRANSFER", "POS", "OTHER"]),
-    reference: z.string().trim().min(1).max(200).optional(),
+    reference: z
+      .string()
+      .optional()
+      .transform((value) => {
+        const trimmed = value?.trim();
+        return trimmed ? trimmed : undefined;
+      }),
     entryDate: z
       .string()
       .regex(/^\d{4}-\d{2}-\d{2}$/, "entryDate must be YYYY-MM-DD")
       .optional(),
     idempotencyKey: z.string().uuid(),
   })
-  .refine((data) => data.method === "CASH" || data.method === "OTHER" || Boolean(data.reference), {
+  .refine((data) => data.reference === undefined || data.reference.length <= 200, {
+    message: "Reference cannot exceed 200 characters.",
+    path: ["reference"],
+  })
+  .refine((data) => (data.method !== "BANK_TRANSFER" && data.method !== "POS") || Boolean(data.reference), {
     message: "reference is required for BANK_TRANSFER and POS payments.",
     path: ["reference"],
   });

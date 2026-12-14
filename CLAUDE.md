@@ -200,6 +200,11 @@ A task is done only when ALL of the following are true:
     which can hide a fixture leak for every local run while CI's always-
     empty cache hits a different order and exposes it, exactly as
     happened in the incident above.
+11. Never run two `jest` e2e invocations at the same time against
+    `scholametric_test` — `global-setup.ts`'s `DROP DATABASE ... WITH
+    (FORCE)` on one run can collide with a still-connected session from
+    the other. Always wait for one invocation to fully exit before
+    starting another, even when just running a single file.
 
 CI runs on GitHub Actions for every push.
 

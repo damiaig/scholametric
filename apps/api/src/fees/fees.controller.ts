@@ -1,4 +1,4 @@
-import { Body, Controller, Get, HttpStatus, Param, ParseUUIDPipe, Patch, Post, Query, Res } from "@nestjs/common";
+import { Body, Controller, Get, Param, ParseUUIDPipe, Patch, Post, Query, Res } from "@nestjs/common";
 import type { Response } from "express";
 import { UserRole } from "@prisma/client";
 import { Roles } from "../common/decorators/roles.decorator";
@@ -84,22 +84,40 @@ export class FeesController {
   }
 
   // v0.10 step 3a (SPEC_V0.10.md §5's table: Bursar/Admin/Proprietor
-  // record payments) — a replay must answer 200, a real creation 201.
-  // @Res({ passthrough: true }) does NOT work for this: confirmed by
-  // reading @nestjs/core's RouterExecutionContext — with passthrough,
-  // Nest still calls responseController.apply(result, res,
-  // httpStatusCode) afterward, where httpStatusCode was already fixed
-  // at request-dispatch time (getStatusByMethod -> 201 for every POST,
-  // since no @HttpCode() here), and ExpressAdapter#reply() then calls
-  // `response.status(statusCode)` UNCONDITIONALLY, silently overwriting
-  // whatever this handler set. Using full manual mode (@Res() with NO
-  // passthrough) instead sets isResponseHandled = true, which skips
-  // Nest's own apply()/reply() entirely — this handler sends the
-  // response itself. AuditInterceptor is unaffected either way: it
-  // reads the handler's RETURN value directly from the Observable
-  // chain, independent of how (or whether) Nest itself sends the HTTP
-  // response — so `return record` below still drives the audit write
-  // (or SKIP_AUDIT no-op) exactly as it would under passthrough.
+  // record payments) — review round 3's contract change: a replay now
+  // answers 201 too (same as a real creation), signaled instead by the
+  // `Idempotent-Replayed: true` response header, via
+  // @Res({ passthrough: true }).
+  //
+  // The PREVIOUS shape (full manual @Res(), no passthrough, to return
+  // 200 on replay) had a real, found-by-review bug: full manual mode
+  // sets Nest's own isResponseHandled = true, skipping
+  // responseController.apply()/reply() entirely, which means the
+  // handler's own `res.status(...).json(record)` call sends the
+  // response to the client SYNCHRONOUSLY, as part of this method's own
+  // execution — i.e. BEFORE next.handle() even emits a value for
+  // AuditInterceptor's concatMap to run against. The audit write and
+  // the HTTP response had no guaranteed ordering: a test asserting "the
+  // audit row exists right after getting the response" was racing the
+  // interceptor's still-in-flight `await this.prisma.auditLog.create()`
+  // against whatever had already been sent to the client, and could
+  // only be made reliable with polling.
+  //
+  // Passthrough mode doesn't have this problem, and is now sufficient
+  // since status is always 201 (nothing conditional left to set):
+  // isResponseHandled stays false, so Nest's OWN reply() is still what
+  // sends the response, and reply() only runs AFTER the full
+  // interceptor chain (including AuditInterceptor's concatMap) has
+  // resolved and emitted its final value — confirmed by reading
+  // RouterExecutionContext's createHandleResponseFn, which calls
+  // responseController.apply() with the Observable chain's fully
+  // resolved result, never the handler's own synchronous side effects.
+  // This makes "audit row exists" deterministic again: by the time the
+  // client's request resolves at all, the audit write (or the
+  // SKIP_AUDIT no-op decision) has already happened, no polling needed.
+  // A header set via `res` in passthrough mode survives untouched:
+  // ExpressAdapter#reply() only ever calls `response.status(...)` and
+  // `.json(...)`, never anything that clears a header set earlier.
   @Roles(UserRole.PROPRIETOR, UserRole.SCHOOL_ADMIN, UserRole.BURSAR)
   @Audit("ledgerEntry", "payment")
   @Post("students/:id/payments")
@@ -107,10 +125,12 @@ export class FeesController {
     @Param("id", ParseUUIDPipe) id: string,
     @Body() dto: CreatePaymentDto,
     @CurrentUser() user: AuthenticatedUser,
-    @Res() res: Response,
+    @Res({ passthrough: true }) res: Response,
   ) {
     const { record, replayed } = await this.feesService.createPayment(id, dto, user);
-    res.status(replayed ? HttpStatus.OK : HttpStatus.CREATED).json(record);
+    if (replayed) {
+      res.setHeader("Idempotent-Replayed", "true");
+    }
     return record;
   }
 
