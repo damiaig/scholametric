@@ -217,8 +217,25 @@ export const createPaymentSchema = z
   });
 export type CreatePaymentInput = z.infer<typeof createPaymentSchema>;
 
+// POST /fees/students/:id/refunds (v0.10 step 3b) — unlike payment's
+// reference, both reference and reason are UNCONDITIONALLY required here
+// (mirrors the DB CHECK, already extended for REFUND's shape in Step 3a).
+export const createRefundSchema = z.object({
+  amountKobo: z.number().int().positive().max(MAX_REFUND_KOBO, "Amount is too large"),
+  method: z.enum(["CASH", "BANK_TRANSFER", "POS", "OTHER"]),
+  reference: z.string().trim().min(1, "A reference is required").max(200, "Reference cannot exceed 200 characters"),
+  reason: z.string().trim().min(1, "A reason is required").max(500, "Reason cannot exceed 500 characters"),
+  entryDate: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, "entryDate must be YYYY-MM-DD")
+    .optional(),
+  idempotencyKey: z.string().uuid(),
+});
+export type CreateRefundInput = z.infer<typeof createRefundSchema>;
+
 // POST /fees/entries/:id/reversal — no entryDate field: a reversal is
-// always recorded "today" (schoolToday()), never backdated.
+// always recorded "today" (schoolToday()), never backdated. Whitelist is
+// PAYMENT, ADJUSTMENT, and (v0.10 step 3b) REFUND.
 export const reverseEntrySchema = z.object({
   reason: z.string().trim().min(1, "A reason is required"),
 });
