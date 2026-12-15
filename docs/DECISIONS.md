@@ -9683,3 +9683,43 @@ that clears a header. The existing audit-count-right-after-the-response assertio
 polling before this fix either, by the way — they were just quietly relying on undefined
 ordering that happened to resolve fast enough locally every time it was run; this is now a
 guarantee, not a coincidence of timing.
+
+## 2026-12-15 — v0.10 step 3b: the dependent-refund invariant, precisely, and the "is REFUND-only guard right" correction
+The round-3-era plan said "a payment cannot be reversed while a refund depends on it" and left
+ADJUSTMENT out of the guard. That was wrong: reversing an ADJUSTMENT restores the discount it
+gave, which increases debt exactly the same way undoing a PAYMENT does (both `CHARGE`-reducing
+types have `baseSign` `-1n` in `ledger-math.ts`, so `signedContribution` for a REVERSAL of
+either is identically `+1n * amount`). Only REFUND and REVERSAL-of-REFUND targets are exempt —
+reversing either only ever adds credit back, never consumes it.
+
+**The invariant** (`wouldReversalOverdrawRefunds`, `ledger-math.ts`), using the same aggregate
+`getLedger` already builds (`aggregateLedgerForStudent`), not a second implementation:
+```
+activeRefundsNet        = sum(REFUND) - sum(REVERSAL of REFUND)
+balance                 = computeBalance(aggregate)                          [existing function]
+balance_post             = balance + reversedAmountKobo   (reversing PAYMENT or ADJUSTMENT
+                                                             both add the amount back identically)
+balanceWithoutRefunds    = balance_post - activeRefundsNet
+cap                      = balanceWithoutRefunds < 0 ? -balanceWithoutRefunds : 0
+REJECT (409) when        activeRefundsNet > cap
+```
+In words: `balanceWithoutRefunds` is what the balance would be, post-reversal, if no refund had
+ever been taken out — i.e. the credit that existed before any refund. The reversal is only safe
+if the net amount actually refunded never exceeded that figure.
+
+**Deliberately flat/term-agnostic, not a per-term FIFO simulation.** `computeFifoTermBreakdown`'s
+own `creditKobo` is **not floored at 0** — confirmed by reading the function: `pool` is returned
+directly as `creditKobo` with no clamping anywhere, and its own existing comment already
+documents the negative-credit case on purpose (a payment reversed after its refund). Since this
+guard never calls `computeFifoTermBreakdown` at all (only `computeBalance`), that non-flooring
+behavior doesn't need re-deriving here — it simply never enters the calculation. An earlier draft
+of this entry claimed the flat check is "strictly more conservative than a full FIFO simulation,
+never less" and tried to construct a worked example proving it. That claim was never actually
+verified and, on working through the algebra properly (`unsafe ⟺ activeRefundsNet > max(0,
+-(balance_post - activeRefundsNet))`, which does not reduce to a clean `balance_post > 0`
+comparison in general), turned out not to obviously hold — found before it shipped, not after.
+Retracted; not required by the brief, and the test suite doesn't claim it either. What IS tested
+(`ledger-math.spec.ts`): the guard's own four direct scenarios (no-refund safe, refund-within-
+payment-credit unsafe, ADJUSTMENT-reversal unsafe, reversed-refund re-frees it) plus one
+multi-term case showing that a currently-zero `creditKobo` is not by itself evidence that a
+reversal is safe — the dedicated check still catches it.
