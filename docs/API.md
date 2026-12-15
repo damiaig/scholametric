@@ -3267,18 +3267,62 @@ sole mechanism (confirmed by mutation-testing — see `docs/DECISIONS.md`).
 `{ reason }` — no `entryDate`: a reversal is always recorded "today"
 (`schoolToday()`), never backdated.
 
-One reversal method for every reversible type; **Step 3a's whitelist is `PAYMENT` and
-`ADJUSTMENT` only** — `400` for any other type (including `CHARGE` and `REVERSAL`
-itself), checked in the service before the request ever reaches the DB trigger that
-also enforces it. `REFUND` is added to the whitelist in Step 3b, alongside the "a
-refund depends on this payment" guard for reversing a `PAYMENT`.
+One reversal method for every reversible type: **`PAYMENT`, `ADJUSTMENT`, and (Step
+3b) `REFUND`** — `400` for any other type (including `CHARGE` and `REVERSAL` itself),
+checked in the service before the request ever reaches the DB trigger that also
+enforces it.
 
 Resolves the entry's student WITHOUT a lock first (`404` if it doesn't exist in this
 school), then takes that student's advisory lock and re-reads the entry fresh under it
 (the same "fresh read under the lock" pattern `POST /fees/charges/generate` already
 uses) before checking it hasn't already been reversed — `409` if it has (backed by a
 pre-existing, Step 2, unique index on `reverses_entry_id` as a second, independent
-layer). Writes an `audit_logs` row (`"ledgerEntry"`/`"reversal"`).
+layer).
+
+**The dependent-refund guard** (Step 3b, SPEC_V0.10.md §5, `docs/DECISIONS.md`
+2026-12-15): reversing a `PAYMENT` or an `ADJUSTMENT` is `409` ("A refund depends on
+this entry; reverse the refund first.") if doing so would leave an active refund with
+nothing behind it — restoring an adjustment's discount increases debt exactly the same
+way undoing a payment does. Never applies to reversing a `REFUND` itself (that only
+ever adds credit back). Uses the exact invariant `wouldReversalOverdrawRefunds`
+(`ledger-math.ts`) computes from `aggregateLedgerForStudent` — the same aggregate
+`GET .../ledger` already builds — under the same per-student lock, re-read fresh, never
+a stale check. Writes an `audit_logs` row (`"ledgerEntry"`/`"reversal"`).
+
+### `POST /fees/students/:id/refunds`
+
+`PROPRIETOR`/`SCHOOL_ADMIN` only — **never** `BURSAR` (§5's table; unlike payments,
+Bursar cannot record a refund). Body: `{ amountKobo, method, reference, reason,
+entryDate?, idempotencyKey }`.
+
+- `amountKobo`: positive integer, capped at `MAX_REFUND_KOBO` (1,000,000,000 kobo,
+  same ceiling and reasoning as `MAX_PAYMENT_KOBO`).
+- `method`: `"CASH" | "BANK_TRANSFER" | "POS" | "OTHER"` — same enum as payments.
+- `reference` and `reason`: **unconditionally required** (non-blank after trimming) —
+  unlike a payment's `reference`, there is no method-conditional carve-out for a
+  refund. Mirrored exactly by the DB `CHECK` (already extended for `REFUND`'s shape in
+  Step 3a's own migration).
+- `entryDate`, `idempotencyKey`: same rules as `POST .../payments`.
+
+**Response**: always `201`, replay signaled by `Idempotent-Replayed: true` — identical
+contract to payments, same reasoning (audit-write-before-response ordering). `400` if
+`amountKobo` exceeds the account's current credit — one message covers both "exceeds
+credit" and "no credit at all" (the latter is just `creditKobo <= 0`). The credit
+check reuses `aggregateLedgerForStudent` + `computeFifoTermBreakdown` — the exact
+functions `GET .../ledger` calls, not a second implementation — under the per-student
+lock, before the receipt-counter lock. (SPEC_V0.10.md §5 doesn't name a status code for
+this case; `400` was chosen as the ordinary validation-failure code, not `409`, since
+nothing about the *request* conflicts with anything — a later request for a smaller
+amount, or after more credit accrues, can succeed.) `refundNumber` is sequential per
+school, gap-free for every refund that actually commits, from the same
+`receipt_counters` row Step 3a added (`last_refund_number`, a separate counter from
+payments' `last_number`). Writes an `audit_logs` row (`"ledgerEntry"`/`"refund"`) —
+same no-second-write-on-replay behavior as payments.
+
+**Idempotency**: identical two-layer design to payments, sharing the SAME
+`(school_id, idempotency_key)` partial unique index — a key already used for a payment
+is a genuine conflict here (`409`), not a coincidence; the replay comparison checks
+`type` for exactly this reason, plus `reason` (which payments have no equivalent of).
 
 ---
 

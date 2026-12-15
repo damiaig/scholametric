@@ -9723,3 +9723,51 @@ Retracted; not required by the brief, and the test suite doesn't claim it either
 payment-credit unsafe, ADJUSTMENT-reversal unsafe, reversed-refund re-frees it) plus one
 multi-term case showing that a currently-zero `creditKobo` is not by itself evidence that a
 reversal is safe — the dedicated check still catches it.
+
+## 2026-12-15 — v0.10 step 3b: refunds, mutation-check findings, and a throttler-sharing bug in our own test
+Full build: `POST /fees/students/:id/refunds` and the reversal whitelist/guard extension
+(previous two entries). A few things worth recording from this round's PROVE:
+
+**Status code for "refund exceeds credit" — `400`, `409` not chosen.** SPEC_V0.10.md §5 doesn't
+name one. Picked `400` (an ordinary validation failure) over `409` (a conflict) because nothing
+about the *request itself* conflicts with anything — the exact same request can succeed later,
+once more credit accrues or a smaller amount is requested, which is the defining property of a
+plain validation failure, not a state conflict. Mirrors `createAdjustment`'s own existing
+"amount exceeds the cap" `400`.
+
+**Mutation-check: "two refunds, different keys, same student, sum exceeds credit."** Per the
+review's own note, no DB constraint backs this at all — there is no unique/check constraint that
+could ever reject "amount too large for current credit," since that's pure application logic.
+Removing the per-student lock makes the test genuinely racy, not deterministically failing: 5 of
+6 attempted runs passed, 1 failed with the exact predicted signature (both requests' credit
+checks read the same pre-commit credit value, both succeeded, producing a real overdraw —
+confirmed via timestamped `console.error` tracing before reverting). Same probabilistic pattern
+Step 3a's own cross-student idempotency finding already established — a narrow race window, real
+but not guaranteed to open on every run.
+
+**Mutation-check: the two headline "refund vs. reversal" races.** Disabling the dependent-refund
+guard entirely: the PAYMENT-vs-refund race failed on the very first attempt (deterministic-looking
+in practice, though not proven to be so); the ADJUSTMENT-vs-refund race failed 1 run in 5. Both
+failures showed the identical signature — both sides of the race succeeding together, the actual
+overdraw the guard exists to prevent. Re-verified the SAME way against the new property test
+(item 5) across 7 seeds: 5 caught the disabled guard, 2 did not happen to generate a sequence
+that exercised it — expected variance for a random walk, not evidence the test is weak (one of
+the 5 catches showed the mechanism directly: a payment reversed while two active refunds totaling
+622,952 kobo still depended on it).
+
+**A real bug in our OWN test, found while writing the extended property test.** The random walk
+tracks `estimatedCredit` locally to decide safe refund amounts without reading the server's own
+state on every step. The first draft didn't adjust it after a successful payment-reversal,
+leaving the local estimate HIGHER than the server's real (now-reduced) credit — the opposite of
+conservative, and it produced an unexpected `400` on what should have been a valid refund. Fixed
+by tracking `{id, amountKobo}` pairs (not bare ids) so the estimate can be corrected by the exact
+reversed amount on every outcome, not just payment/refund creation.
+
+**A throttler-sharing bug in our OWN test, found right after.** `payments-property.e2e-spec.ts`'s
+two `it` blocks share one `createTestApp()` instance (one `beforeAll` for the whole file), and
+therefore share ONE in-memory `ThrottlerGuard` counter (CLAUDE.md §5: 100 requests/minute per
+user, enforced globally, not loosened for tests). The first test alone stays under that comfortably;
+adding the second test's own ~200+ requests under the SAME admin token pushed their COMBINED count
+over the limit, surfacing as an unrelated-looking `429 ThrottlerException` partway through a later
+iteration. Fixed by giving the second test its own login (`proprietor@sunrise.test`, a different
+`userId`, a different tracker key) rather than raising or bypassing the real limit.
