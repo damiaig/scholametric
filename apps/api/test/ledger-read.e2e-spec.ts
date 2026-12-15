@@ -102,6 +102,14 @@ describe("GET /fees/students/:id/ledger (e2e) — SPEC_V0.10.md §4/§5/§8", ()
     scheduleItemId?: string;
     reversesEntryId?: string;
     reason?: string;
+    // v0.10 step 3a — PAYMENT/REFUND's own shape, now required by the
+    // extended ledger_entries_type_shape_chk. receiptNumber/refundNumber
+    // must be unique per school across every seedEntry/seedForSecondStudent
+    // call in this whole file (one partial unique index covers all of it).
+    method?: "CASH" | "BANK_TRANSFER" | "POS" | "OTHER";
+    reference?: string;
+    receiptNumber?: number;
+    refundNumber?: number;
   }
 
   async function seedEntry(input: SeedEntryInput) {
@@ -186,9 +194,9 @@ describe("GET /fees/students/:id/ledger (e2e) — SPEC_V0.10.md §4/§5/§8", ()
 
       // 14,000 paid: fully clears T1's effective 7,000 (8,000 - 1,000),
       // leaves 7,000 against T2's 9,000.
-      await seedEntry({ type: "PAYMENT", amountKobo: 14_000_00 });
+      await seedEntry({ type: "PAYMENT", amountKobo: 14_000_00, method: "CASH", receiptNumber: 9001 });
       // A 500 refund, then reversed — net refund is 0.
-      const refund = await seedEntry({ type: "REFUND", amountKobo: 500_00 });
+      const refund = await seedEntry({ type: "REFUND", amountKobo: 500_00, method: "CASH", reference: "REF-1", refundNumber: 9001, reason: "Test refund" });
       await seedEntry({ type: "REVERSAL", amountKobo: 500_00, reversesEntryId: refund.id, reason: "Reversed for test" });
     });
 
@@ -454,7 +462,7 @@ describe("GET /fees/students/:id/ledger (e2e) — SPEC_V0.10.md §4/§5/§8", ()
 
     describe("rejected by the DB", () => {
       it("a reversal of a REVERSAL", async () => {
-        const payment = await seedEntry({ type: "PAYMENT", amountKobo: 50_00 });
+        const payment = await seedEntry({ type: "PAYMENT", amountKobo: 50_00, method: "CASH", receiptNumber: 9002 });
         const firstReversal = await seedEntry({ type: "REVERSAL", amountKobo: 50_00, reversesEntryId: payment.id, reason: "first reversal" });
 
         const error = await captureRejection(() =>
@@ -473,7 +481,7 @@ describe("GET /fees/students/:id/ledger (e2e) — SPEC_V0.10.md §4/§5/§8", ()
       });
 
       it("a reversal pointing at another student's PAYMENT", async () => {
-        const otherPayment = await seedForSecondStudent({ type: "PAYMENT", amountKobo: 30_00 });
+        const otherPayment = await seedForSecondStudent({ type: "PAYMENT", amountKobo: 30_00, method: "CASH", receiptNumber: 9003 });
 
         const error = await captureRejection(() =>
           seedEntry({ type: "REVERSAL", amountKobo: 30_00, reversesEntryId: otherPayment.id, reason: "wrong student" }),
@@ -482,7 +490,7 @@ describe("GET /fees/students/:id/ledger (e2e) — SPEC_V0.10.md §4/§5/§8", ()
       });
 
       it("a reversal with a different amount_kobo than the reversed entry", async () => {
-        const payment = await seedEntry({ type: "PAYMENT", amountKobo: 20_00 });
+        const payment = await seedEntry({ type: "PAYMENT", amountKobo: 20_00, method: "CASH", receiptNumber: 9004 });
 
         const error = await captureRejection(() =>
           seedEntry({ type: "REVERSAL", amountKobo: 15_00, reversesEntryId: payment.id, reason: "wrong amount" }),
@@ -491,7 +499,7 @@ describe("GET /fees/students/:id/ledger (e2e) — SPEC_V0.10.md §4/§5/§8", ()
       });
 
       it("reverses_entry_id set on a non-REVERSAL row", async () => {
-        const payment = await seedEntry({ type: "PAYMENT", amountKobo: 10_00 });
+        const payment = await seedEntry({ type: "PAYMENT", amountKobo: 10_00, method: "CASH", receiptNumber: 9005 });
 
         const error = await captureRejection(() =>
           seedEntry({
@@ -521,13 +529,13 @@ describe("GET /fees/students/:id/ledger (e2e) — SPEC_V0.10.md §4/§5/§8", ()
 
     describe("accepted by the DB — full-amount reversal, same student", () => {
       it("a reversal of a PAYMENT", async () => {
-        const payment = await seedEntry({ type: "PAYMENT", amountKobo: 40_00 });
+        const payment = await seedEntry({ type: "PAYMENT", amountKobo: 40_00, method: "CASH", receiptNumber: 9006 });
         const reversal = await seedEntry({ type: "REVERSAL", amountKobo: 40_00, reversesEntryId: payment.id, reason: "undo payment" });
         expect(reversal.id).toBeDefined();
       });
 
       it("a reversal of a REFUND", async () => {
-        const refund = await seedEntry({ type: "REFUND", amountKobo: 12_00 });
+        const refund = await seedEntry({ type: "REFUND", amountKobo: 12_00, method: "CASH", reference: "REF-2", refundNumber: 9002, reason: "Test refund" });
         const reversal = await seedEntry({ type: "REVERSAL", amountKobo: 12_00, reversesEntryId: refund.id, reason: "undo refund" });
         expect(reversal.id).toBeDefined();
       });

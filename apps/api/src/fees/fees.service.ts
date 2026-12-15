@@ -9,7 +9,8 @@ import { PaginationQueryDto } from "../common/pagination/pagination-query.dto";
 import { throwIfForeignKeyConstraint, throwIfUniqueConstraint } from "../common/prisma/prisma-errors";
 import { runLockedTransaction } from "../common/prisma/locked-transaction";
 import { mapLockContentionError } from "../common/filters/all-exceptions.filter";
-import { studentLockKey } from "../grades/lock-keys";
+import { receiptCounterLockKey, studentLockKey } from "../grades/lock-keys";
+import { SKIP_AUDIT } from "../common/decorators/audit.decorator";
 import type { AuthenticatedUser } from "../common/types/authenticated-user";
 import type {
   FeeSchedule,
@@ -26,12 +27,15 @@ import { ListFeesStudentsQueryDto } from "./dto/list-fees-students-query.dto";
 import { FeeScheduleItemDto } from "./dto/fee-schedule-item.dto";
 import { GenerateChargesDto } from "./dto/generate-charges.dto";
 import { CreateAdjustmentDto } from "./dto/create-adjustment.dto";
+import { CreatePaymentDto } from "./dto/create-payment.dto";
+import { ReverseEntryDto } from "./dto/reverse-entry.dto";
 
 const scheduleInclude = {
   items: { orderBy: { position: "asc" } },
 } satisfies Prisma.FeeScheduleInclude;
 
 type ScheduleRow = Prisma.FeeScheduleGetPayload<{ include: typeof scheduleInclude }>;
+type LedgerEntryRow = Prisma.LedgerEntryGetPayload<Record<string, never>>;
 
 type GenerationBucket = "created" | "alreadyComplete" | "scheduleChanged" | "unmatched" | "skippedInactive" | "failed";
 
@@ -50,6 +54,18 @@ export class FeesService {
     private readonly prisma: PrismaService,
     private readonly tenantContext: TenantContext,
   ) {}
+
+  // Review item 3(b) — TEST SEAM, no-op in production; never called with
+  // intent outside payments.e2e-spec.ts, which monkey-patches this exact
+  // static property for the duration of one test, then restores it.
+  // `static`, not an instance property: FeesService is request-scoped
+  // (it depends on the request-scoped TenantContext), so a NEW instance
+  // backs every HTTP call — a test can never reliably get a HANDLE on
+  // the specific instance that will serve its own request via app.get()/
+  // app.resolve(). A static class property has no such problem: every
+  // instance, however many Nest creates, reads the one shared hook. See
+  // createPayment's own call site for why this exists.
+  static testHookAfterIdempotencyPrecheck: () => Promise<void> = async () => {};
 
   // GET /fees/students (SPEC_V0.10.md §5) — the Bursar's own, narrower
   // lookup. Deliberately NOT a call into StudentsService: the Bursar must
@@ -513,6 +529,199 @@ export class FeesService {
     });
   }
 
+  // v0.10 step 3a (SPEC_V0.10.md §2/§4/§5) — review item 7: deliberately
+  // the SAME student lookup as getLedger below (no deletedAt/status
+  // filter), NOT createAdjustment's (which filters deletedAt: null) and
+  // NOT generateChargesForOneStudent's ACTIVE-only check. A payment must
+  // be recordable against an inactive, withdrawn, or soft-deleted
+  // student's existing balance — SPEC_V0.10.md §5's "student leaving"
+  // rule says the ledger and whatever is still owed on it outlive the
+  // student's active enrollment; recording money already owed is a
+  // different operation from generating NEW charges, which does stay
+  // ACTIVE-only.
+  //
+  // Idempotency (Q1/review items 4-5): a cheap pre-check happens INSIDE
+  // the locked transaction, right after the student lock and before the
+  // receipt-counter lock — it only helps against a race with ANOTHER
+  // request for the SAME student (same lock, so genuinely serialized).
+  // The partial unique index on (school_id, idempotency_key) is the
+  // actual correctness backstop, for the case this pre-check cannot see:
+  // the SAME key reused across two DIFFERENT students, who hold two
+  // DIFFERENT locks and are never serialized against each other. Either
+  // path converges on the same resolvePaymentReplay() below, which never
+  // re-queries inside an aborted transaction (review item 4) — a Postgres
+  // transaction that has already thrown refuses any further command
+  // until it ends, so the "what already exists" lookup after a P2002
+  // always runs as a fresh query via this.prisma, never tx.
+  async createPayment(studentId: string, dto: CreatePaymentDto, currentUser: AuthenticatedUser): Promise<{ record: LedgerEntryRecord; replayed: boolean }> {
+    const schoolId = this.tenantContext.schoolId;
+    const student = await this.prisma.student.findFirst({ where: forSchool(schoolId, { id: studentId }) });
+    if (!student) {
+      throw new NotFoundException("Student not found.");
+    }
+
+    const entryDate = dto.entryDate ?? schoolToday();
+    if (entryDate > schoolToday()) {
+      throw new BadRequestException("entryDate cannot be in the future.");
+    }
+
+    try {
+      const result = await runLockedTransaction(this.prisma, async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${studentLockKey(schoolId, studentId)}))`;
+
+        const existing = await tx.ledgerEntry.findFirst({ where: { schoolId, idempotencyKey: dto.idempotencyKey } });
+        if (existing) {
+          return { kind: "existing" as const, entry: existing };
+        }
+
+        // Review item 3(b) — TEST SEAM, no-op in production. A real race
+        // between this pre-check and the insert below only happens under
+        // genuine concurrency (see payments.e2e-spec.ts's own
+        // Promise.all-based test), which is timing-dependent, not
+        // deterministic. This hook lets a test insert a conflicting row
+        // deterministically at exactly this point, forcing the P2002
+        // recovery branch below every single time, to assert its
+        // replay/409 behavior without relying on a race window.
+        await FeesService.testHookAfterIdempotencyPrecheck();
+
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${receiptCounterLockKey(schoolId)}))`;
+
+        // updated_at has no DB-level default (Prisma's @updatedAt is a
+        // client-side behavior on generated create/update calls, not a
+        // column default) — a raw INSERT must set it explicitly, on the
+        // insert branch too, not only the ON CONFLICT UPDATE branch.
+        const [{ last_number: receiptNumber }] = await tx.$queryRaw<{ last_number: number }[]>`
+          INSERT INTO receipt_counters (school_id, last_number, last_refund_number, updated_at)
+          VALUES (${schoolId}::uuid, 1, 0, now())
+          ON CONFLICT (school_id) DO UPDATE SET last_number = receipt_counters.last_number + 1, updated_at = now()
+          RETURNING last_number
+        `;
+
+        const entry = await tx.ledgerEntry.create({
+          data: {
+            schoolId,
+            studentId,
+            type: LedgerEntryType.PAYMENT,
+            amountKobo: dto.amountKobo,
+            method: dto.method,
+            reference: dto.reference ?? null,
+            receiptNumber,
+            entryDate: new Date(`${entryDate}T00:00:00Z`),
+            recordedByUserId: currentUser.userId,
+            idempotencyKey: dto.idempotencyKey,
+          },
+        });
+        return { kind: "created" as const, entry };
+      });
+
+      if (result.kind === "existing") {
+        return this.resolvePaymentReplay(result.entry, studentId, dto, entryDate);
+      }
+      return { record: toLedgerEntryRecord(result.entry), replayed: false };
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+        const existing = await this.prisma.ledgerEntry.findFirst({ where: { schoolId, idempotencyKey: dto.idempotencyKey } });
+        if (existing) {
+          return this.resolvePaymentReplay(existing, studentId, dto, entryDate);
+        }
+      }
+      throw error;
+    }
+  }
+
+  // Shared by both the in-lock pre-check path and the P2002-backstop
+  // path above. "The comparison includes entry type" (review item 4) —
+  // not meaningful within 3a alone (this endpoint only ever creates
+  // PAYMENT rows), but the idempotency_key column/index is shared with
+  // Step 3b's refund endpoint; comparing type here stops a key minted
+  // for one endpoint from being silently treated as a replay of the
+  // other. A replay tags its response with SKIP_AUDIT (audit.decorator.ts)
+  // so AuditInterceptor writes no second audit_logs row — nothing new
+  // actually happened.
+  private resolvePaymentReplay(
+    existing: LedgerEntryRow,
+    studentId: string,
+    dto: CreatePaymentDto,
+    entryDate: string,
+  ): { record: LedgerEntryRecord; replayed: boolean } {
+    const matches =
+      existing.type === LedgerEntryType.PAYMENT &&
+      existing.studentId === studentId &&
+      existing.amountKobo === dto.amountKobo &&
+      existing.method === dto.method &&
+      (existing.reference ?? null) === (dto.reference ?? null) &&
+      existing.entryDate.toISOString().slice(0, 10) === entryDate;
+
+    if (!matches) {
+      throw new ConflictException("This idempotency key was already used for a different payment.");
+    }
+
+    const record = toLedgerEntryRecord(existing) as LedgerEntryRecord & Record<symbol, unknown>;
+    record[SKIP_AUDIT] = true;
+    return { record, replayed: true };
+  }
+
+  // v0.10 step 3a (SPEC_V0.10.md §4/§5, review item 6) — ONE reversal
+  // method for PAYMENT and ADJUSTMENT (3a's whitelist; Step 3b adds
+  // REFUND to the whitelist AND the "a refund depends on this payment"
+  // credit guard — see the marker below). Pre-read WITHOUT any lock
+  // first, purely to resolve studentId and reject an unreversible type
+  // cheaply; the STUDENT lock is taken before the authoritative re-read,
+  // same "fresh read under the lock" pattern generateChargesForOneStudent
+  // already uses. Entry type never changes after insert (append-only),
+  // so checking it once, before the lock, is safe.
+  async reverseEntry(entryId: string, dto: ReverseEntryDto, currentUser: AuthenticatedUser): Promise<LedgerEntryRecord> {
+    const schoolId = this.tenantContext.schoolId;
+    const target = await this.prisma.ledgerEntry.findFirst({ where: { schoolId, id: entryId } });
+    if (!target) {
+      throw new NotFoundException("Ledger entry not found.");
+    }
+    if (target.type !== LedgerEntryType.PAYMENT && target.type !== LedgerEntryType.ADJUSTMENT) {
+      throw new BadRequestException(`A ${target.type} entry cannot be reversed.`);
+    }
+
+    const entryDate = schoolToday();
+
+    return runLockedTransaction(this.prisma, async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${studentLockKey(schoolId, target.studentId)}))`;
+
+      const fresh = await tx.ledgerEntry.findFirst({ where: { schoolId, id: entryId } });
+      if (!fresh) {
+        throw new NotFoundException("Ledger entry not found.");
+      }
+
+      const alreadyReversed = await tx.ledgerEntry.findFirst({ where: { schoolId, reversesEntryId: fresh.id } });
+      if (alreadyReversed) {
+        throw new ConflictException("This entry has already been reversed.");
+      }
+
+      // Step 3b extension point: when fresh.type === REFUND is added to
+      // the whitelist above, a check belongs HERE for PAYMENT only — "a
+      // refund depends on this payment" — simulating the aggregate/FIFO
+      // read with this reversal already applied and rejecting (409) if
+      // the resulting creditKobo would go negative.
+
+      try {
+        const created = await tx.ledgerEntry.create({
+          data: {
+            schoolId,
+            studentId: fresh.studentId,
+            termId: fresh.termId,
+            type: LedgerEntryType.REVERSAL,
+            amountKobo: fresh.amountKobo,
+            reversesEntryId: fresh.id,
+            reason: dto.reason,
+            entryDate: new Date(`${entryDate}T00:00:00Z`),
+            recordedByUserId: currentUser.userId,
+          },
+        });
+        return toLedgerEntryRecord(created);
+      } catch (error) {
+        throwIfUniqueConstraint(error, "This entry has already been reversed.");
+      }
+    });
+  }
+
   // v0.10 step 2 (SPEC_V0.10.md §4) — review item 3: the DB aggregate
   // (GROUP BY type and effective term, reversals joined to the type AND
   // term they reverse) is the source of truth; computeBalance/
@@ -542,6 +751,18 @@ export class FeesService {
       this.prisma.ledgerEntry.count({ where: { schoolId, studentId } }),
     ]);
 
+    // v0.10 step 3a — reversedByEntryId per row, for the "this receipt was
+    // reversed" banner Step 7's print view needs. One extra query, not a
+    // per-row N+1: every entry on THIS page that is reversed by something
+    // is found in a single batch lookup keyed by reverses_entry_id.
+    const reversals = rows.length
+      ? await this.prisma.ledgerEntry.findMany({
+          where: { schoolId, reversesEntryId: { in: rows.map((row) => row.id) } },
+          select: { id: true, reversesEntryId: true },
+        })
+      : [];
+    const reversedByMap = new Map(reversals.map((r) => [r.reversesEntryId as string, r.id]));
+
     const aggregate = await this.aggregateLedgerForStudent(this.prisma, schoolId, studentId);
     const balanceKobo = computeBalance(aggregate);
 
@@ -556,7 +777,12 @@ export class FeesService {
     const fifo = computeFifoTermBreakdown(aggregate, terms.map((term) => term.id));
 
     return {
-      entries: paginate(rows.map(toLedgerEntryRecord), total, query.page, query.pageSize),
+      entries: paginate(
+        rows.map((row) => toLedgerEntryRecord(row, reversedByMap.get(row.id) ?? null)),
+        total,
+        query.page,
+        query.pageSize,
+      ),
       balance: {
         balanceKobo: Number(balanceKobo),
         creditKobo: Number(fifo.creditKobo),
@@ -608,7 +834,11 @@ function sumRows(rows: LedgerAggregateRow[], predicate: (row: LedgerAggregateRow
   return rows.filter(predicate).reduce((sum, row) => sum + row.totalKobo, 0n);
 }
 
-function toLedgerEntryRecord(entry: Prisma.LedgerEntryGetPayload<Record<string, never>>): LedgerEntryRecord {
+// reversedByEntryId defaults to null — correct for every write-path
+// caller (createAdjustment, createPayment, reverseEntry): nothing can
+// reverse an entry before it exists. Only getLedger ever passes a real
+// value, resolved via its own batch lookup above.
+function toLedgerEntryRecord(entry: LedgerEntryRow, reversedByEntryId: string | null = null): LedgerEntryRecord {
   return {
     id: entry.id,
     type: entry.type,
@@ -618,9 +848,14 @@ function toLedgerEntryRecord(entry: Prisma.LedgerEntryGetPayload<Record<string, 
     scheduleItemId: entry.scheduleItemId,
     reversesEntryId: entry.reversesEntryId,
     reason: entry.reason,
+    method: entry.method,
+    reference: entry.reference,
+    receiptNumber: entry.receiptNumber,
+    refundNumber: entry.refundNumber,
     entryDate: entry.entryDate.toISOString().slice(0, 10),
     recordedByUserId: entry.recordedByUserId,
     createdAt: entry.createdAt.toISOString(),
+    reversedByEntryId,
   };
 }
 

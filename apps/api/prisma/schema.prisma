@@ -161,6 +161,7 @@ model School {
   feeSchedules              FeeSchedule[]
   feeScheduleItems          FeeScheduleItem[]
   ledgerEntries             LedgerEntry[]
+  receiptCounter            ReceiptCounter?
 
   @@map("schools")
 }
@@ -1510,6 +1511,14 @@ enum LedgerEntryType {
   REVERSAL
 }
 
+// v0.10 step 3a (SPEC_V0.10.md §2/§4) — PAYMENT and REFUND only.
+enum PaymentMethod {
+  CASH
+  BANK_TRANSFER
+  POS
+  OTHER
+}
+
 model LedgerEntry {
   id               String          @id @default(uuid(7)) @db.Uuid
   schoolId         String          @map("school_id") @db.Uuid
@@ -1529,14 +1538,27 @@ model LedgerEntry {
   // see that field's own comment.
   scheduleItemId   String?         @map("schedule_item_id") @db.Uuid
   // REVERSAL only (raw CHECK requires it there); @unique so a payment or a
-  // refund can be reversed at most once. method/reference/receipt_number/
-  // refund_number are deliberately NOT columns yet — review round 2:
-  // Step 3 adds them together with PAYMENT/REFUND's own write path and
-  // shape constraint, not ahead of time as unused columns here.
+  // refund can be reversed at most once.
   reversesEntryId  String?         @unique @map("reverses_entry_id") @db.Uuid
-  // ADJUSTMENT and REVERSAL only (raw CHECK requires it there, and that
-  // it's non-blank after trimming).
+  // ADJUSTMENT, REVERSAL and REFUND require it (raw CHECK), non-blank
+  // after trimming. PAYMENT never carries one.
   reason           String?
+  // v0.10 step 3a (SPEC_V0.10.md §2/§4) — PAYMENT and REFUND only (raw
+  // CHECK). Required for both.
+  method           PaymentMethod?
+  // PAYMENT (optional — raw CHECK requires it only when method is
+  // BANK_TRANSFER or POS, per the review's item 1) and REFUND (always
+  // required). Never set on CHARGE/ADJUSTMENT/REVERSAL.
+  reference        String?
+  // PAYMENT only, @unique per school via a partial index below (this
+  // column alone can't express "unique within school_id" in the DSL).
+  receiptNumber    Int?            @map("receipt_number")
+  // REFUND only (Step 3b writes it; the column/CHECK/index land now per
+  // the "add all four columns together" decision — see migration note).
+  refundNumber     Int?            @map("refund_number")
+  // PAYMENT and REFUND only — the double-click guard (review item 4/5).
+  // Per-school unique via a partial index below.
+  idempotencyKey   String?         @map("idempotency_key")
   // School-local date (schoolToday(), Africa/Lagos) — never the host/
   // browser clock. @db.Date, not a timestamptz: a ledger date is a day,
   // not an instant.
@@ -1570,13 +1592,35 @@ model LedgerEntry {
   reversedByEntry LedgerEntry?     @relation("LedgerEntryReversal")
 
   // The idempotency partial unique index (school_id, student_id, term_id,
-  // schedule_item_id WHERE type = 'CHARGE') and the two append-only
-  // triggers are all raw SQL in this model's migration — not expressible
-  // in this DSL, same precedent as the hand-added trigram indexes on
-  // Student. Do not let a future `prisma migrate dev` propose dropping
-  // any of them; a dedicated test asserts they all exist in the live DB
-  // (see ledger-read.e2e-spec.ts).
+  // schedule_item_id WHERE type = 'CHARGE'), the two append-only
+  // triggers, the reversal-validation trigger, and (v0.10 step 3a) THREE
+  // more partial unique indexes — (school_id, receipt_number),
+  // (school_id, refund_number), (school_id, idempotency_key), each
+  // WHERE ... IS NOT NULL — are all raw SQL in this model's migrations,
+  // not expressible in this DSL, same precedent as the hand-added
+  // trigram indexes on Student. Do not let a future `prisma migrate dev`
+  // propose dropping any of them; a dedicated test asserts they all
+  // exist in the live DB (see ledger-read.e2e-spec.ts).
   @@index([schoolId, studentId])
   @@index([schoolId, termId])
   @@map("ledger_entries")
+}
+
+// v0.10 step 3a (SPEC_V0.10.md §4) — one row per school, incremented
+// under `fees:receipt-counter:${schoolId}` (lock-keys.ts), always AFTER
+// the per-student lock, inside the same transaction as the ledger
+// insert it numbers — a rollback (idempotency conflict, credit check,
+// CHECK violation) rolls back the increment too, so successful payments
+// and refunds are numbered with no gaps, but a failed attempt never
+// burns a number. Receipts and refund vouchers are numbered separately.
+model ReceiptCounter {
+  schoolId         String   @id @map("school_id") @db.Uuid
+  lastNumber       Int      @default(0) @map("last_number")
+  lastRefundNumber Int      @default(0) @map("last_refund_number")
+  createdAt        DateTime @default(now()) @map("created_at")
+  updatedAt        DateTime @updatedAt @map("updated_at")
+
+  school School @relation(fields: [schoolId], references: [id], onDelete: Restrict)
+
+  @@map("receipt_counters")
 }

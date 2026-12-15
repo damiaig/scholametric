@@ -1,4 +1,5 @@
-import { Body, Controller, Get, Param, ParseUUIDPipe, Patch, Post, Query } from "@nestjs/common";
+import { Body, Controller, Get, Param, ParseUUIDPipe, Patch, Post, Query, Res } from "@nestjs/common";
+import type { Response } from "express";
 import { UserRole } from "@prisma/client";
 import { Roles } from "../common/decorators/roles.decorator";
 import { Audit } from "../common/decorators/audit.decorator";
@@ -12,6 +13,8 @@ import { ListFeeSchedulesQueryDto } from "./dto/list-fee-schedules-query.dto";
 import { ListFeesStudentsQueryDto } from "./dto/list-fees-students-query.dto";
 import { GenerateChargesDto } from "./dto/generate-charges.dto";
 import { CreateAdjustmentDto } from "./dto/create-adjustment.dto";
+import { CreatePaymentDto } from "./dto/create-payment.dto";
+import { ReverseEntryDto } from "./dto/reverse-entry.dto";
 
 // v0.10 step 1/2 (SPEC_V0.10.md §5/§6) — the role matrix for everything
 // built so far: PROPRIETOR/SCHOOL_ADMIN write schedules AND adjustments;
@@ -78,5 +81,64 @@ export class FeesController {
   @Get("students/:id/ledger")
   getLedger(@Param("id", ParseUUIDPipe) id: string, @Query() query: PaginationQueryDto) {
     return this.feesService.getLedger(id, query);
+  }
+
+  // v0.10 step 3a (SPEC_V0.10.md §5's table: Bursar/Admin/Proprietor
+  // record payments) — review round 3's contract change: a replay now
+  // answers 201 too (same as a real creation), signaled instead by the
+  // `Idempotent-Replayed: true` response header, via
+  // @Res({ passthrough: true }).
+  //
+  // The PREVIOUS shape (full manual @Res(), no passthrough, to return
+  // 200 on replay) had a real, found-by-review bug: full manual mode
+  // sets Nest's own isResponseHandled = true, skipping
+  // responseController.apply()/reply() entirely, which means the
+  // handler's own `res.status(...).json(record)` call sends the
+  // response to the client SYNCHRONOUSLY, as part of this method's own
+  // execution — i.e. BEFORE next.handle() even emits a value for
+  // AuditInterceptor's concatMap to run against. The audit write and
+  // the HTTP response had no guaranteed ordering: a test asserting "the
+  // audit row exists right after getting the response" was racing the
+  // interceptor's still-in-flight `await this.prisma.auditLog.create()`
+  // against whatever had already been sent to the client, and could
+  // only be made reliable with polling.
+  //
+  // Passthrough mode doesn't have this problem, and is now sufficient
+  // since status is always 201 (nothing conditional left to set):
+  // isResponseHandled stays false, so Nest's OWN reply() is still what
+  // sends the response, and reply() only runs AFTER the full
+  // interceptor chain (including AuditInterceptor's concatMap) has
+  // resolved and emitted its final value — confirmed by reading
+  // RouterExecutionContext's createHandleResponseFn, which calls
+  // responseController.apply() with the Observable chain's fully
+  // resolved result, never the handler's own synchronous side effects.
+  // This makes "audit row exists" deterministic again: by the time the
+  // client's request resolves at all, the audit write (or the
+  // SKIP_AUDIT no-op decision) has already happened, no polling needed.
+  // A header set via `res` in passthrough mode survives untouched:
+  // ExpressAdapter#reply() only ever calls `response.status(...)` and
+  // `.json(...)`, never anything that clears a header set earlier.
+  @Roles(UserRole.PROPRIETOR, UserRole.SCHOOL_ADMIN, UserRole.BURSAR)
+  @Audit("ledgerEntry", "payment")
+  @Post("students/:id/payments")
+  async createPayment(
+    @Param("id", ParseUUIDPipe) id: string,
+    @Body() dto: CreatePaymentDto,
+    @CurrentUser() user: AuthenticatedUser,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const { record, replayed } = await this.feesService.createPayment(id, dto, user);
+    if (replayed) {
+      res.setHeader("Idempotent-Replayed", "true");
+    }
+    return record;
+  }
+
+  // §5's table: reversals are Admin/Proprietor only, never Bursar.
+  @Roles(UserRole.PROPRIETOR, UserRole.SCHOOL_ADMIN)
+  @Audit("ledgerEntry", "reversal")
+  @Post("entries/:id/reversal")
+  reverseEntry(@Param("id", ParseUUIDPipe) id: string, @Body() dto: ReverseEntryDto, @CurrentUser() user: AuthenticatedUser) {
+    return this.feesService.reverseEntry(id, dto, user);
   }
 }

@@ -61,3 +61,12 @@ export function examYearLockKey(schoolId: string, sessionId: string): string {
 export function studentLockKey(schoolId: string, studentId: string): string {
   return `fees:student:${schoolId}:${studentId}`;
 }
+
+// v0.10 step 3a — taken ONLY by a payment or refund, ALWAYS after
+// studentLockKey above, never before it and never without it (see
+// FeesService.createPayment). The schools table's own row lock
+// (SchoolsService#update, FOR NO KEY UPDATE) is a completely separate
+// mechanism and is never touched by this.
+export function receiptCounterLockKey(schoolId: string): string {
+  return `fees:receipt-counter:${schoolId}`;
+}

@@ -3073,13 +3073,14 @@ no separate parent-only method, matching Homework's own precedent. **Response `2
 
 ---
 
-## Fees (v0.10 steps 1-2, SPEC_V0.10.md §3/§4/§5/§6)
+## Fees (v0.10 steps 1-3a, SPEC_V0.10.md §3/§4/§5/§6)
 
 Module `fees`. Step 1: schedules + the Bursar's own student lookup. Step 2: charge
-generation and the ledger (adjustments, balance/FIFO read). No payments, receipts,
-refunds, reversals, plans, or notices yet (those land in Steps 3-4). See
-`PATCH /students/:id/residency` and `PATCH /schools/:id/has-boarding` above, both part
-of Step 1.
+generation and the ledger (adjustments, balance/FIFO read). Step 3a: payments, receipt
+numbering, and the reversal endpoint (PAYMENT and ADJUSTMENT only). Refunds, the
+REFUND branch of the reversal endpoint, payment notices, plans, and reports land in
+Steps 3b-5. See `PATCH /students/:id/residency` and `PATCH /schools/:id/has-boarding`
+above, both part of Step 1.
 
 ### `GET /fees/students?search=&page=&pageSize=`
 
@@ -3188,9 +3189,96 @@ payments are applied to them FIFO (oldest term's outstanding charge first).
 `creditKobo` is money paid in beyond every term's outstanding charge, minus net
 refunds. `404` cross-tenant.
 
+`LedgerEntryRecord` (v0.10 step 3a adds `method`, `reference`, `receiptNumber`,
+`refundNumber`, and `reversedByEntryId` to the shape Step 2 shipped): `{ id, type,
+termId, amountKobo, description, scheduleItemId, reversesEntryId, reason, method,
+reference, receiptNumber, refundNumber, entryDate, recordedByUserId, createdAt,
+reversedByEntryId }`. `method`/`reference`/`receiptNumber`/`refundNumber` are `null` on
+every type except `PAYMENT` (`method`, `receiptNumber`, optionally `reference`) and
+`REFUND` (all four, once Step 3b ships). `reversedByEntryId` is resolved per row by this
+endpoint alone (a batch lookup, not a per-row query) — `null` unless some OTHER entry
+reverses this one; always `null` on the single-record response any write endpoint
+returns (nothing can reverse an entry before it exists).
+
 `ledger_entries` is append-only: no route or service method updates or deletes a row,
 backed by a `BEFORE UPDATE OR DELETE` trigger at the database level (`docs/
 DECISIONS.md`) — not just the absence of a service method.
+
+### `POST /fees/students/:id/payments`
+
+`PROPRIETOR`, `SCHOOL_ADMIN`, or `BURSAR` (§5's table — payments are the one money-
+movement write Bursar can make). Body: `{ amountKobo, method, reference?, entryDate?,
+idempotencyKey }`.
+
+- `amountKobo`: positive integer, capped at `MAX_PAYMENT_KOBO` (1,000,000,000 kobo =
+  ₦10,000,000 — a wide margin under the `amount_kobo` column's ~₦21.47M 32-bit ceiling;
+  amounts needing to get closer to that ceiling need an `amount_kobo` BIGINT migration,
+  tracked in `docs/BACKLOG.md`).
+- `method`: `"CASH" | "BANK_TRANSFER" | "POS" | "OTHER"`.
+- `reference`: required (non-blank after trimming) only when `method` is
+  `BANK_TRANSFER` or `POS`; optional for `CASH`/`OTHER`. Blank/whitespace-only
+  normalizes to absent either way; a non-string value or one over 200 characters
+  (after trimming) is `400` regardless of `method`. Mirrored exactly by a DB `CHECK`,
+  not just the DTO.
+- `entryDate`: optional, defaults to `schoolToday()`; `400` if it's in the future or not
+  a date-only (`YYYY-MM-DD`) string.
+- `idempotencyKey`: **required** UUID, not optional — the double-click guard. See below.
+
+**Response**: always `201` with the created/existing `LedgerEntryRecord`, now carrying a
+`receiptNumber` (sequential per school, gap-free for every payment that actually
+commits). An idempotent replay (see below) is signaled by the response header
+`Idempotent-Replayed: true` instead of a different status code — a real creation never
+carries this header. (Review round 3 contract change: replay used to answer `200`; see
+`docs/DECISIONS.md` for why that broke the audit-write-before-response ordering
+guarantee and was reverted.) `400` on validation failure or a future `entryDate`. `404`
+if the student doesn't exist in this school (cross-tenant included) — **recordable
+regardless of the student's status or `deletedAt`**, mirroring `GET .../ledger`'s own
+lookup, not `POST .../adjustments`'s ACTIVE-only one: a payment settles money already
+owed, which outlives the student's active enrollment (SPEC_V0.10.md §5's "student
+leaving" rule). Writes an `audit_logs` row (`"ledgerEntry"`/`"payment"`) — **except** on
+a replay, which writes none (nothing new happened) — and that write is guaranteed to
+have already happened by the time the response reaches the client (see `docs/
+DECISIONS.md`).
+
+**Idempotency**: sending the identical `idempotencyKey` twice (same student, amount,
+method, reference, entryDate, and entry type — the key's uniqueness is per-school, not
+per-endpoint, so it is shared with Step 3b's refund endpoint) returns the **same**
+record both times, `201` both times, the second carrying `Idempotent-Replayed: true`,
+never a second row. Sending the same key with a **different** body is `409`. Protected
+two ways: a cheap in-transaction pre-check (right
+after the per-student advisory lock, before the receipt-counter lock), which alone
+serializes two requests for the *same* student; and a partial unique index on
+`(school_id, idempotency_key)`, which is the actual backstop for the same key reused
+across two *different* students (who hold two different locks and are never serialized
+against each other). A `P2002` hit from the index is re-resolved by a **fresh** query —
+never inside the now-aborted transaction, which Postgres refuses any further command on.
+
+**Locking**: per-student advisory lock, then (only if no existing idempotent match is
+found) `fees:receipt-counter:${schoolId}` — fixed order, never reversed, run through
+`runLockedTransaction`. The receipt number itself comes from an atomic
+`INSERT ... ON CONFLICT DO UPDATE ... RETURNING` against `receipt_counters`, which is
+what actually guarantees gap-free uniqueness under concurrency; the advisory lock is
+defense-in-depth and lock-ordering consistency with the rest of this codebase, not the
+sole mechanism (confirmed by mutation-testing — see `docs/DECISIONS.md`).
+
+### `POST /fees/entries/:id/reversal`
+
+`PROPRIETOR`/`SCHOOL_ADMIN` only — **never** `BURSAR` (§5's table). Body:
+`{ reason }` — no `entryDate`: a reversal is always recorded "today"
+(`schoolToday()`), never backdated.
+
+One reversal method for every reversible type; **Step 3a's whitelist is `PAYMENT` and
+`ADJUSTMENT` only** — `400` for any other type (including `CHARGE` and `REVERSAL`
+itself), checked in the service before the request ever reaches the DB trigger that
+also enforces it. `REFUND` is added to the whitelist in Step 3b, alongside the "a
+refund depends on this payment" guard for reversing a `PAYMENT`.
+
+Resolves the entry's student WITHOUT a lock first (`404` if it doesn't exist in this
+school), then takes that student's advisory lock and re-reads the entry fresh under it
+(the same "fresh read under the lock" pattern `POST /fees/charges/generate` already
+uses) before checking it hasn't already been reversed — `409` if it has (backed by a
+pre-existing, Step 2, unique index on `reverses_entry_id` as a second, independent
+layer). Writes an `audit_logs` row (`"ledgerEntry"`/`"reversal"`).
 
 ---
 

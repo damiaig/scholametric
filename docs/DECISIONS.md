@@ -9505,3 +9505,181 @@ exactly the two seeded Sunrise JSS 1 rows and nothing else, anywhere — proved 
 planting a deliberate leak (confirmed it fails the run, exit code 1, before reverting). See
 CLAUDE.md §7 items 9-10 for the standing fixture rule and the fresh-jest-cache PROVE step this
 incident added to the DoD.
+
+## 2026-12-14 — v0.10 step 3a: payments, receipt numbering, reversal (PAYMENT/ADJUSTMENT only)
+Ledger gains `method`, `reference`, `receipt_number`, `refund_number`, `idempotency_key`
+(schema.prisma + a hand-appended extension of `ledger_entries_type_shape_chk`, same migration
+as Step 2's), plus `receipt_counters` (one row per school, `last_number`/`last_refund_number`).
+`POST /fees/students/:id/payments` (Bursar/Admin/Proprietor) and `POST /fees/entries/:id/
+reversal` (Admin/Proprietor; whitelists PAYMENT/ADJUSTMENT only — REFUND is Step 3b).
+
+**`prisma migrate dev --create-only` hit the same documented false positive again** (CLAUDE.md
+§5's running list): it proposed `DROP INDEX` for both of `students`' hand-added trigram indexes,
+which it never tracks because they're not expressible in the DSL. Both lines were stripped
+before the migration was ever applied — confirmed intact afterward via `pg_indexes`. Verified
+this time (unlike Step 2's, written entirely by hand while Docker was down): `prisma migrate
+diff --from-migrations ./prisma/migrations --to-url <dev-db> --shadow-database-url <throwaway>`
+reported "No difference detected", and `migrate deploy` applied the full 22-migration history
+cleanly to a brand-new empty database.
+
+**A real bug, found by the first e2e run, not by review**: the receipt-counter's atomic
+`INSERT ... ON CONFLICT DO UPDATE ... RETURNING` omitted `updated_at` on the INSERT branch (only
+set on the UPDATE branch) — Prisma's `@updatedAt` is a client-side behavior on generated
+create/update calls, not a column default, so a raw SQL insert that never got routed through
+the generated client needed it explicit. Surfaced immediately as a `23502` NOT NULL violation on
+the very first payment attempt; fixed by adding `updated_at` to the INSERT's own column list.
+
+**Idempotency design** (double-click guard, SPEC_V0.10.md §2's real money-duplication risk):
+`idempotencyKey` is a required UUID on `POST .../payments` (shared column/index with Step 3b's
+refund endpoint — the replay comparison checks entry `type` too, so a key reused across the two
+endpoints is a conflict, not a false replay). Two layers: a cheap in-transaction pre-check right
+after the per-student lock (serializes two requests for the SAME student, since they share that
+lock), and a partial unique index on `(school_id, idempotency_key)` as the actual backstop for
+the same key reused across two DIFFERENT students (different locks, never serialized against
+each other). A `P2002` from the index is re-resolved by a fresh query, never inside the
+now-aborted transaction — Postgres refuses any further command on a transaction that has already
+thrown. A replay is tagged via a new `SKIP_AUDIT` symbol (`audit.decorator.ts`) that
+`AuditInterceptor` checks before writing; a `Symbol`-keyed property is invisible to
+`JSON.stringify`/`res.json` by the language's own spec (confirmed with a one-line Node repro
+before relying on it), so the client never sees the tag but the interceptor can still read it
+pre-serialization.
+
+**`@Res({ passthrough: true })` cannot set a conditional HTTP status (201 vs 200 replay) —
+confirmed by reading `@nestjs/core`'s own source, not assumed from docs.** `RouterExecutionContext`
+always computes `httpStatusCode` up front (from `@HttpCode()` or `getStatusByMethod` — 201 for
+every POST with neither), and `ExpressAdapter#reply()` calls `response.status(statusCode)`
+UNCONDITIONALLY whenever that value is set, silently overwriting anything the handler set on
+`res` earlier in passthrough mode. Fixed by using full manual `@Res()` (no `passthrough`), which
+sets Nest's own `isResponseHandled = true` and skips `reply()` entirely — the handler sends the
+response itself (`res.status(...).json(record)`), while still `return`ing the record so
+`AuditInterceptor` (which reads the handler's return value directly off the Observable chain,
+independent of how — or whether — Nest itself sends the HTTP response) behaves identically to
+every other route.
+
+**Mutation-check findings, instrumented, not assumed** (CLAUDE.md §7 item 8; full table in the
+PR description). Removing the receipt-counter advisory lock, and separately the reversal's
+student lock, left their respective concurrency tests passing every time across 5 reruns each —
+both are caught by a DB-level mechanism (`receipt_counters`' atomic upsert; Step 2's pre-existing
+flat unique index on `reverses_entry_id`) that doesn't depend on the lock at all. Removing the
+partial `idempotency_key` index for the "two DIFFERENT students, same key" race was the one case
+that actually mattered: `console.error`-timestamped tracing showed both requests' in-lock
+pre-checks reading "not found" within ~15ms of each other, before either had committed — both
+then inserted, producing two rows under one key. Deterministic reruns of the SAME mutated code
+gave 2 failures in 5 attempts, not 5/5 — a genuinely racy, not a reliably-failing, test; reported
+as such rather than overclaiming a clean fail. All mutations reverted and reconfirmed (typecheck
+clean, 151/151 fees tests green) before committing.
+
+**Removing the service-level reversal type whitelist still gets rejected by the DB trigger**
+(review item 4's defense-in-depth proof) — but the HTTP contract degrades from a clean `400` to
+a raw, untranslated `500` (`throwIfUniqueConstraint` only catches `P2002`; the trigger's
+`RAISE EXCEPTION` is a different, uncaught error code). The service-level check stays required
+for the HTTP contract even though the DB backstop alone prevents the actual bad write.
+
+**Review item 1 resolved**: `reference` is required on a PAYMENT only when `method` is
+`BANK_TRANSFER` or `POS` (optional for `CASH`/`OTHER`, since a cash desk payment often has no
+bank reference); always required on a REFUND (Step 3b). Mirrored exactly between
+`CreatePaymentDto`'s `@ValidateIf` and the DB `CHECK`.
+
+**Review item 7 resolved**: `createPayment`'s student lookup deliberately mirrors `getLedger`'s
+(no `deletedAt`/`status` filter), not `createAdjustment`'s (`deletedAt: null`) or
+`generateChargesForOneStudent`'s (ACTIVE-only) — a payment settles money already owed, which
+outlives the student's active enrollment (SPEC_V0.10.md §5's "student leaving" rule). Tested
+directly against a WITHDRAWN student and a soft-deleted one.
+
+## 2026-12-14 — v0.10 step 3a, second review round: a genuine counter-test gap, and a deterministic idempotency proof
+Two gaps found by review, both fixed:
+
+**Counter-test sensitivity**: the original "5 parallel payments... gap-free receipt numbers" test
+only ever used ONE student — same-student requests already fully serialize on the per-student
+advisory lock regardless of whether `receipt_counters`' own increment is correct, so the test
+could never have caught a broken counter mechanism. Added a second test, 5 DIFFERENT students
+(same school) concurrently, which is the real cross-request contention `receipt_counters`
+exists for. Mutation-tested by replacing the atomic `INSERT ... ON CONFLICT DO UPDATE ...
+RETURNING` with a non-atomic SELECT-then-UPDATE (15ms artificial delay between them, to make the
+TOCTOU window observable) and removing the advisory lock: the new test FAILS, via two different
+mechanisms depending on whether `receipt_counters` already had a row for the school — a PK
+collision on `school_id` (fresh DB, both concurrent INSERTs race) or a `(school_id,
+receipt_number)` unique violation (warm DB, two requests compute the identical next number — a
+textbook lost update). Reverted; the SAME-student test (where the lock alone already serializes
+everything) was unaffected by either mutation, confirming it was never testing the counter
+mechanism specifically.
+
+**Deterministic idempotency proof**: the two existing `Promise.all`-based idempotency tests
+exercise the P2002 recovery branch (`FeesService.createPayment`'s catch block) only when a real
+race actually lands in the narrow window between the in-lock pre-check and the insert — true
+under genuine concurrency, but not something a single test run can guarantee hit every time.
+Added: (a) a pure DB-level test — two direct `ledgerEntry.create()` calls with the same
+`(school_id, idempotency_key)`, asserting the second throws a unique-constraint error, plus an
+index-existence assertion in `ledger-read.e2e-spec.ts`'s own style; (b) a new STATIC test seam,
+`FeesService.testHookAfterIdempotencyPrecheck` (a no-op in production), called right after the
+pre-check and before the receipt-counter lock — a test can monkey-patch it to insert a
+"winning" row deterministically at exactly that point, forcing the P2002 branch on every run,
+not just a lucky one. Had to be `static`, not an instance property: `FeesService` is
+request-scoped (it depends on the request-scoped `TenantContext`), so a fresh instance backs
+every HTTP call and a test can never reliably hold the one instance that will serve its own
+request via `app.get()`/`app.resolve()` — a static class property sidesteps that entirely, since
+every instance reads the same shared hook. Two scenarios: a matching-body replay (200, same
+receipt number as the "winning" row, and `receipt_counters.last_number` unchanged — the failed
+attempt's own increment rolled back with its transaction) and a different-body conflict (409,
+same unchanged-counter assertion). A real bug surfaced while writing these: both tests initially
+computed their synthetic "winning" receipt number as `last_number + 500`, a fixed offset from a
+value the hook itself never advances — two tests in the same file run computed the IDENTICAL
+number and collided with each other's own leftover row. Fixed with a plain per-file monotonic
+counter instead of a derived offset. Mutation-checked: commenting out the P2002 catch entirely
+makes both new deterministic tests fail with a raw 500 (the error propagates unhandled), exactly
+as the two timing-dependent tests already implied but couldn't prove on every single run.
+
+## 2026-12-14 — v0.10 step 3a, third review round: a real validation gap, and an ordering bug in round 1's own @Res() fix
+Two required changes:
+
+**`@ValidateIf(false)` skips every OTHER validator on that property, regardless of decorator
+order — not just the ones textually written after it, and not just the "required" ones.**
+`CreatePaymentDto.reference`'s original shape (`@ValidateIf(isBankOrPos)` guarding
+`@IsString`/`@MinLength`/`@MaxLength`) left a CASH/OTHER reference completely unvalidated
+whenever the guard was false — contrary to its own comment, which claimed a value sent anyway
+was "still validated if present." A blank/whitespace CASH reference would reach the service as
+non-null whitespace, violate the DB CHECK's `length(btrim(reference)) > 0` clause, and surface
+as an uncaught, untranslated 500 — not the clean 400 the comment implied. A non-string or
+over-length CASH/OTHER reference had the identical gap. Fixed with one custom constraint
+(`PaymentReferenceShapeConstraint`, same precedent as `generate-charges.dto.ts`'s
+`ExactlyOneOfClassArmOrStudentConstraint` — a rule no single decorator chain can express),
+encoding the full rule once: absent/blank is valid only when `method` doesn't require a
+reference; a non-string present value is always invalid; a non-blank value over 200 characters
+is always invalid regardless of method. `packages/shared`'s `createPaymentSchema` had the
+mirror-image bug from a different cause: `z.string().trim().min(1).max(200).optional()` —
+`.optional()` only permits the KEY to be absent, not an empty string once present, so it
+rejected `""` for every method including CASH/OTHER, where it should mean "no reference given."
+Fixed with the same transform-then-conditionally-require shape as the DTO. Mutation-checked:
+removing just the blank-to-`undefined` `@Transform` step (keeping the constraint itself intact)
+reproduces the predicted raw 500 on a blank CASH reference exactly, confirming the normalization
+step — not the constraint — is what turns that case into a clean 201.
+
+**Round 1's `@Res()` fix for the replay status code introduced a real audit-ordering bug.**
+Round 1 used full manual `@Res()` (no `passthrough`) specifically so a replay could answer `200`
+instead of `201`, reasoning (confirmed against `@nestjs/core`'s source) that `isResponseHandled`
+staying `false` under `passthrough` would let Nest's own `reply()` silently overwrite a manually
+set status. That reasoning about the status code was correct — but it missed a second
+consequence of the same mechanism: full manual mode means the handler's own
+`res.status(...).json(record)` call sends the response to the client SYNCHRONOUSLY, as part of
+the controller method's own execution, which completes and returns a value to `next.handle()`
+**before** `AuditInterceptor`'s `concatMap` (which `await`s `this.prisma.auditLog.create(...)`)
+ever runs against it. The audit write and the HTTP response had no guaranteed ordering — a test
+asserting "the audit row exists right after getting the response" was racing the
+still-in-flight audit write against a response the client may already have received, and could
+only be made reliably green with polling. Round 1's own comment claimed "AuditInterceptor is
+unaffected either way... so `return record` still drives the audit write... exactly as it would
+under passthrough" — true that the interceptor still runs and still writes the row, false that
+the ORDER relative to the client-visible response is the same.
+
+Fixed by changing the contract instead of the transport mechanism: a replay now answers `201`
+too (nothing conditional left to set on the status), signaled instead by a response header,
+`Idempotent-Replayed: true`, set via `res.setHeader(...)` under ordinary
+`@Res({ passthrough: true })`. This restores the correct ordering: `isResponseHandled` stays
+`false`, so Nest's own `reply()` (confirmed via `RouterExecutionContext.createHandleResponseFn`)
+is what sends the response, and `reply()` only runs after the full interceptor chain — including
+the audit write — has resolved. A header set on `res` earlier survives untouched, since
+`ExpressAdapter#reply()` only ever calls `response.status(...)` and `.json(...)`, never anything
+that clears a header. The existing audit-count-right-after-the-response assertions needed no
+polling before this fix either, by the way — they were just quietly relying on undefined
+ordering that happened to resolve fast enough locally every time it was run; this is now a
+guarantee, not a coincidence of timing.

@@ -2,6 +2,68 @@
 
 ## Deferred / known issues
 
+- v0.10 step 3a's `Idempotent-Replayed` response header (`POST /fees/students/:id/payments`) is
+  same-origin only right now. If the web app (or any other frontend) ever needs to read it
+  cross-origin, it must be added to the API's CORS `exposedHeaders` list — browsers hide
+  non-simple response headers from cross-origin JS by default otherwise. Not needed today: the
+  web app is served same-origin.
+
+## 2026-12-14 — a stuck jest process and a rejected hypothesis: NOT two overlapping e2e runs
+While verifying `payments-property.e2e-spec.ts`'s new seeded PRNG (an UNREQUESTED extra check,
+not part of the step 3a deliverable itself — two same-seed runs, then a different-seed run),
+TWO DIFFERENT things happened, run strictly one after another, and must not be conflated:
+
+1. **The first run (default seed, `det-1`) FAILED — this was not a hang.** Jest's own per-test
+   timeout fired: `Exceeded timeout of 30000 ms for a test`, reported as a normal test FAILURE
+   (`✕`, `Test Suites: 1 failed`), after completing only 2 of 20 iterations. Separately, AFTER
+   that failure, the process also printed a lingering "Jest did not exit one second after the
+   test run has completed" warning — an open-handles symptom (some in-flight HTTP/DB call the
+   30s cutoff aborted mid-flight), not the failure itself. The process still exited on its own;
+   the whole run took ~31s total.
+2. **The third run (`PAYMENTS_PROPERTY_SEED=42`) HUNG — this is the real incident.** It sat at
+   0% CPU for 28+ minutes with an empty output file (never got far enough to log even its first
+   line) and had to be killed. `pg_stat_activity` showed ZERO connections to `scholametric_test`
+   at the time — not a blocked query, not a lock wait, nothing. This rejects the natural first
+   hypothesis (two jest runs overlapped against the same DB, so `global-setup.ts`'s `DROP
+   DATABASE ... WITH (FORCE)` blocked on the other's still-open connection): that would show up
+   as a visible blocked/blocking session pair in `pg_stat_activity`, and there was none. Checked
+   the actual shell history too — every jest invocation in this session ran strictly
+   sequentially (a `for` loop and sequential script statements never overlap by construction;
+   no second `npx jest` was ever issued while one was still running). Zero DB connections plus
+   0% CPU for 28+ minutes matches the ALREADY-documented v0.9.1 entry's own signature (OS-level
+   suspension/throttling) exactly, not a new concurrency bug.
+
+The middle run (`det-2`, same default seed as `det-1`) completed normally and, for as far as
+`det-1` got before its timeout, produced byte-identical output — confirming the seeded PRNG
+itself works correctly regardless of either anomaly above. CLAUDE.md §7 item 11 added
+regardless, as a cheap general hygiene rule independent of whether it caused either incident.
+
+## 2026-12-14 — amount_kobo needs a BIGINT migration once amounts approach the int4 ceiling
+`MAX_PAYMENT_KOBO`/`MAX_REFUND_KOBO` (v0.10 step 3a, `packages/shared/src/fees.ts`) are set to
+1,000,000,000 kobo (₦10,000,000) — a wide margin under `ledger_entries.amount_kobo`'s actual
+int4 ceiling (2^31-1 kobo, ~₦21.47M), same reasoning as `MAX_FEE_ITEM_KOBO`. If a future version
+ever needs a single payment/refund closer to that ceiling (or any ceiling increase at all),
+`amount_kobo` needs a BIGINT migration first — the column itself, not just the application-level
+constant, is what actually bounds a single row.
+
+## 2026-12-14 — mutation-check findings, v0.10 step 3a: three advisory locks are defense-in-depth, not the sole guarantee
+PROVE for step 3a (payments, receipt numbering, reversal) mutation-tested every new lock/guard
+per CLAUDE.md §7 item 8. Three results worth recording because they're genuinely surprising, not
+because anything is broken:
+- Removing `fees:receipt-counter:${schoolId}` (receipt numbering) and removing the student lock
+  in `FeesService.reverseEntry` each left their respective concurrency test passing 5/5 reruns,
+  unchanged. Both are caught instead by a DB-level mechanism that doesn't need the lock at all —
+  the atomic `INSERT ... ON CONFLICT DO UPDATE ... RETURNING` on `receipt_counters` (Postgres's
+  own row lock), and Step 2's pre-existing flat unique index on `reverses_entry_id` respectively.
+  Both locks stay in the code (mandated ordering/consistency with every other ledger write in
+  this codebase), but neither is the thing actually preventing a double-write here.
+- Removing the partial unique index on `(school_id, idempotency_key)` made the "same key, two
+  DIFFERENT students, concurrent" test **flaky, not deterministically failing** — 2 of 5 reruns
+  failed (both requests' in-lock pre-checks read "not found" before either committed, so both
+  inserted). This is the one case among the three where the removed protection is load-bearing;
+  it just doesn't fail every single time because the race window is narrow. See
+  `docs/DECISIONS.md` (2026-12-14) for the instrumented timestamps that pinned this down.
+
 ## 2026-12-12 — unexplained: bursar-negative-sweep's "GET /api/v1/teachers is 403" got a 401 once, under full-suite load only
 One of three fresh-jest-cache full-suite runs during v0.10 step 2 review round 4 PROVE got a 401
 instead of the expected 403 on this one `it.each` case; 6/6 isolated re-runs (33/33 each) and 2/3
@@ -74,6 +136,21 @@ a first test exceeding its Jest timeout, every later test in the same file casca
 connection errors from there. A second and third full-suite run (fresh cache each time) passed
 both files clean in well under a minute each, consistent with a one-off suspend, not a
 regression — neither file was touched by that round's changes.
+
+**2026-12-14 — seen again, three times, three different unrelated files, during v0.10 step
+3a's full-suite runs.** Three consecutive full-suite runs each failed a DIFFERENT set of files,
+none of them fees/payments/reversals (which passed 100% every single time, in isolation and
+embedded in all three runs): (1) `me-homework`/`homework-retention`/`lesson-retention`/
+`me-lessons` — traced to this session's OWN concurrent load at the time (git worktree add/
+remove, git stash, a `docker builder prune` of 20GB, several already-heavy runs back to back
+with no recovery gap); all four passed clean in isolation immediately after. (2)
+`portal-accounts.e2e-spec.ts` — a 120s timeout on its "provisions the real seeded roster" test;
+in isolation the SAME test took 42.5s, comfortably under the timeout but close enough to the
+edge that it tips over under any added contention — exactly this entry's own pattern. (3)
+`me-student.e2e-spec.ts` (361s timeout) and a cascading `academic-setup.e2e-spec.ts` 404
+(consistent with a connection pool starved by (2)'s hang, not its own bug) — both passed clean
+in isolation, in under 2s each. All seven files were re-verified individually against the CI
+invocation before concluding this; none failed standalone.
 
 ## e2e test database never resets between local runs — FIXED (v0.9 Step 2a, 2026-11-19)
 `apps/api/test/global-setup.ts` only created `scholametric_test` if it didn't already exist,
