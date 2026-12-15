@@ -187,9 +187,12 @@ describe(`property (e2e): random payment/reversal sequences via the real API —
         }
       }
     },
-    // Explicit, not Jest's default left implicit: measured 626-678ms
-    // across 3 sequential local runs (caffeinate -dims, no concurrent
-    // load) — 5000ms is a round number comfortably over 4x the slowest.
-    5000,
+    // Explicit, not jest-e2e.json's testTimeout (30000) left implicit —
+    // this is a HANG guard, not a performance bound: the test itself
+    // measured 626-678ms across 3 sequential local runs (caffeinate
+    // -dims, no concurrent load), ~44x faster than this. Never set below
+    // the config's own testTimeout; 30000 here is that same value,
+    // stated explicitly rather than inherited.
+    30_000,
   );
 });
