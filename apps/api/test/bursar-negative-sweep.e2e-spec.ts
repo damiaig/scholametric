@@ -80,6 +80,11 @@ describe("BURSAR negative sweep (e2e) — SPEC_V0.10.md §5", () => {
     // v0.10 step 3b — §5's table: refunds are Admin/Proprietor only,
     // never Bursar (unlike payments).
     { method: "post", path: `/api/v1/fees/students/${FAKE_ID}/refunds`, body: {} },
+    // v0.10 step 3c — §5's table: sending a payment notice is PARENT
+    // only, never Bursar (unlike confirming/rejecting one, which IS
+    // Bursar-reachable — see payment-notices.e2e-spec.ts's own full role
+    // sweep for that positive case).
+    { method: "post", path: `/api/v1/me/children/${FAKE_ID}/fees/payment-notices`, body: {} },
   ];
 
   it.each(WRITE_ROUTES)("$method $path is 403 for a BURSAR token", async ({ method, path, body }) => {
@@ -128,6 +133,10 @@ describe("BURSAR negative sweep (e2e) — SPEC_V0.10.md §5", () => {
     "/api/v1/fees/schedules",
     "/api/v1/fees/schedules/:id",
     "/api/v1/fees/students/:id/ledger",
+    // v0.10 step 3c — §5's table: confirming/rejecting a payment notice
+    // is Bursar-reachable (unlike refunds/reversals/adjustments above),
+    // so the queue it decides from is too.
+    "/api/v1/fees/payment-notices",
   ];
 
   function discoverGetPaths(app: INestApplication): string[] {

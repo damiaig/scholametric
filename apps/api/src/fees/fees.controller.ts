@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, ParseUUIDPipe, Patch, Post, Query, Res } from "@nestjs/common";
+import { Body, Controller, Get, HttpCode, HttpStatus, Param, ParseUUIDPipe, Patch, Post, Query, Res } from "@nestjs/common";
 import type { Response } from "express";
 import { UserRole } from "@prisma/client";
 import { Roles } from "../common/decorators/roles.decorator";
@@ -193,9 +193,13 @@ export class FeesController {
     return record;
   }
 
+  // An action on an existing row, no new resource created — 200, not the
+  // POST default 201 (same convention as /me/homework/:id/complete and
+  // evaluations/:id/publish elsewhere in this codebase).
   @Roles(UserRole.PROPRIETOR, UserRole.SCHOOL_ADMIN, UserRole.BURSAR)
   @Audit("paymentNotice", "reject")
   @Post("payment-notices/:id/reject")
+  @HttpCode(HttpStatus.OK)
   rejectPaymentNotice(@Param("id", ParseUUIDPipe) id: string, @Body() dto: RejectPaymentNoticeDto, @CurrentUser() user: AuthenticatedUser) {
     return this.feesService.rejectPaymentNotice(id, dto, user);
   }
