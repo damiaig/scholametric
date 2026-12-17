@@ -3073,14 +3073,15 @@ no separate parent-only method, matching Homework's own precedent. **Response `2
 
 ---
 
-## Fees (v0.10 steps 1-3a, SPEC_V0.10.md §3/§4/§5/§6)
+## Fees (v0.10 steps 1-3c, SPEC_V0.10.md §3/§4/§5/§6)
 
-Module `fees`. Step 1: schedules + the Bursar's own student lookup. Step 2: charge
-generation and the ledger (adjustments, balance/FIFO read). Step 3a: payments, receipt
-numbering, and the reversal endpoint (PAYMENT and ADJUSTMENT only). Refunds, the
-REFUND branch of the reversal endpoint, payment notices, plans, and reports land in
-Steps 3b-5. See `PATCH /students/:id/residency` and `PATCH /schools/:id/has-boarding`
-above, both part of Step 1.
+Module `fees` (plus two parent-facing routes under `me`). Step 1: schedules + the
+Bursar's own student lookup. Step 2: charge generation and the ledger (adjustments,
+balance/FIFO read). Step 3a: payments, receipt numbering, and the reversal endpoint
+(PAYMENT and ADJUSTMENT only). Step 3b: refunds, and the REFUND branch of the reversal
+endpoint. Step 3c: payment notices. Plans and reports land in Steps 4-5. See
+`PATCH /students/:id/residency` and `PATCH /schools/:id/has-boarding` above, both part
+of Step 1.
 
 ### `GET /fees/students?search=&page=&pageSize=`
 
@@ -3330,6 +3331,108 @@ same no-second-write-on-replay behavior as payments.
 `(school_id, idempotency_key)` partial unique index — a key already used for a payment
 is a genuine conflict here (`409`), not a coincidence; the replay comparison checks
 `type` for exactly this reason, plus `reason` (which payments have no equivalent of).
+
+### `POST /me/children/:id/fees/payment-notices` (v0.10 step 3c, SPEC_V0.10.md §4/§5/§6)
+
+`PARENT` only. `assertChildBelongsToCaller` runs first — a real child outside this
+parent's own family, or a real id in a different school, is `404`, identically to a
+nonexistent one. Body: `{ amountKobo, transferDate, bankReference }` — a claim, nothing
+more: no `idempotencyKey` (this writes no ledger entry and changes no balance by
+itself — SPEC_V0.10.md §5's own rule).
+
+- `amountKobo`: positive integer, capped at `MAX_PAYMENT_KOBO` (the notice becomes a
+  payment once confirmed, so it shares that ceiling, not a separate looser one).
+- `transferDate`: `YYYY-MM-DD`; `400` if it's in the future.
+- `bankReference`: trimmed, 1-200 characters; `400` if blank.
+
+**Response**: `201` with the new `PaymentNoticeRecord` (`status: "PENDING"`). `409` if
+this child already has 10 PENDING notices awaiting a decision (a cap, not a general
+rate limit — confirming or rejecting one frees a slot). No `audit_logs` write (a parent
+self-action, same precedent as `/me/homework/:id/complete`'s own un-audited mutation).
+
+### `GET /me/children/:id/fees/payment-notices?page=&pageSize=` (v0.10 step 3c)
+
+`PARENT` only, same `assertChildBelongsToCaller` gate. **Response `200`**: `{ items:
+PaymentNoticeRecord[], total, page, pageSize }`, newest-first. `PaymentNoticeRecord`:
+`{ id, studentId, amountKobo, transferDate, bankReference, status, reason,
+receiptNumber, createdAt }` — deliberately **hides the decider** (no `decidedByUserId`,
+`decidedAt`, `sentByUserId`, or `ledgerEntryId` field at all, per SPEC_V0.10.md §5's
+parent-view rule): a parent sees only status, the rejection reason (if any), and the
+resulting receipt number (once confirmed) — `null` while still `PENDING`.
+
+### `GET /fees/payment-notices?status=&page=&pageSize=` (v0.10 step 3c)
+
+`PROPRIETOR`, `SCHOOL_ADMIN`, or `BURSAR` — the decision queue (§5's table: confirming
+or rejecting a notice is Bursar-reachable, unlike refunds/reversals/adjustments).
+`status` (optional): `"PENDING" | "CONFIRMED" | "REJECTED"`. **Response `200`**: `{
+items: PaymentNoticeStaffRecord[], total, page, pageSize }`, **oldest-first** (a work
+queue — the longest-waiting claim should be the first one a reviewer sees).
+`PaymentNoticeStaffRecord` extends `PaymentNoticeRecord` with `{ sentByUserId,
+decidedByUserId, decidedAt, ledgerEntryId, student: { firstName, lastName,
+admissionNumber, classArmLabel } }` — the student identification a reviewer's queue
+needs without a separate lookup.
+
+### `POST /fees/payment-notices/:id/confirm` (v0.10 step 3c, SPEC_V0.10.md §4/§5)
+
+`PROPRIETOR`, `SCHOOL_ADMIN`, or `BURSAR`. Body: `{ amountKobo, idempotencyKey }` —
+`amountKobo` is the amount the reviewer reads off the bank statement, which may differ
+from the notice's own claim (**both numbers stay on record** — SPEC_V0.10.md §4: the
+notice's `amountKobo` is untouched, the created `LedgerEntryRecord`'s `amountKobo` is
+the confirmed one). No `method`/`reference`/`entryDate` fields: the created payment is
+always `BANK_TRANSFER`, its `reference` is always the notice's own `bankReference`, and
+its `entryDate` is always the notice's own `transferDate` — **never** "today". `404` if
+the notice doesn't exist in this school (cross-tenant included).
+
+**One transaction**: `SELECT ... FOR UPDATE` the notice row, then (only once its status
+is confirmed `PENDING` under that lock) the duplicate-transfer guard, then the payment
+itself through the exact same locked, idempotent core `POST .../payments` uses
+(student lock, then receipt-counter lock — `createLockedPaymentEntry`, shared, not
+duplicated), then one `UPDATE` setting `CONFIRMED` + `decidedByUserId` + `decidedAt` +
+`ledgerEntryId`. See `docs/DECISIONS.md` for the lock-ordering writeup and which parts
+of "decided exactly once" the row lock itself guarantees versus which parts are the
+pre-existing student/receipt-counter locks' job.
+
+**Duplicate-transfer guard**: `409` ("A payment with this bank reference already
+exists (receipt #N).") if an **active** (unreversed) `BANK_TRANSFER` `PAYMENT` already
+exists in this school under the same bank reference, compared trimmed/whitespace-
+collapsed/uppercased on both sides — catches the same real-world transfer being
+confirmed twice under two different notices, regardless of case or stray spacing. A
+reversed payment under the same reference does **not** trip this guard. `createPayment`
+itself has **no** equivalent check (`docs/BACKLOG.md`).
+
+**Response**: `201` with the updated `PaymentNoticeStaffRecord`. **Idempotency**:
+`idempotencyKey` is **required**. A retry with the **same** key against an
+already-`CONFIRMED` notice replays (`201` + `Idempotent-Replayed: true`, no second
+payment). Anything else about an already-decided notice — `REJECTED`, or `CONFIRMED`
+with a different or absent key — is `409` ("This payment notice has already been
+confirmed/rejected."). A key already used by an **unrelated** payment (a different
+notice, or a plain `POST .../payments` call) is `409` ("This idempotency key was
+already used for a different payment.") and leaves the notice `PENDING` — the whole
+transaction rolls back, so a failed confirm attempt never partially confirms anything.
+A key already used to confirm a **different** notice specifically is `409`
+("...used to confirm a different payment notice.") via `payment_notices`' own partial
+unique index on `(school_id, idempotency_key)` — a second, independent layer behind
+the `ledgerEntry` check, same two-layer shape as `POST .../payments`'s own.
+
+### `POST /fees/payment-notices/:id/reject` (v0.10 step 3c, SPEC_V0.10.md §4/§5)
+
+`PROPRIETOR`, `SCHOOL_ADMIN`, or `BURSAR` — same roles as confirm. Body: `{ reason }`
+— required, non-blank after trimming. `404` if the notice doesn't exist in this school.
+
+**Response**: `200` (not `201` — rejecting creates no new row, same convention as
+`POST /me/homework/:id/complete`), the updated `PaymentNoticeStaffRecord`
+(`status: "REJECTED"`, `reason` set, `decidedByUserId`/`decidedAt` set,
+`ledgerEntryId` stays `null`). `409` if the notice isn't `PENDING` (already confirmed
+or already rejected).
+
+**No transaction, no advisory lock** — a single conditional
+`UPDATE ... WHERE status = 'PENDING'` (`409` on zero rows affected). Postgres's own
+row-level lock on that `UPDATE` is the **entire** guarantee that a notice is decided at
+most once here: a concurrent confirm or a second reject on the same row blocks on it
+until the first commits, then re-evaluates the `WHERE` clause against the now-current
+row and matches nothing. A `BEFORE UPDATE` guard trigger (`payment_notices_no_redecision_trg`,
+migration `20261217090759`) backstops any future write that forgets this `WHERE`
+clause — not load-bearing for this method's own correctness.
 
 ---
 

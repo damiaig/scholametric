@@ -10016,3 +10016,68 @@ dependent-refund guard (not a full-suite run — see the 2026-12-16 entry above)
 seed 7's first attempt; it passed clean on immediate retry and has not recurred since. Left here
 unexplained rather than guessed at — not reproduced, not investigated further, out of this
 round's scope.
+
+## 2026-12-17 — v0.10 step 3c: payment notices — lock ordering, DB-vs-lock guarantees, status codes
+
+New `payment_notices` table (`PaymentNoticeStatus`: PENDING/CONFIRMED/REJECTED), its own
+status-shape `CHECK`, a partial unique index on `(school_id, idempotency_key)`, and a
+`BEFORE UPDATE` guard trigger rejecting any write to an already-decided row
+(`payment_notices_no_redecision_trg`, migration `20261217090759`). `POST /me/children/:id/
+fees/payment-notices` (PARENT) + its own `GET`; `GET /fees/payment-notices?status=` +
+`POST .../confirm` / `.../reject` (Bursar/Admin/Proprietor).
+
+**Lock ordering — notice row, then student, then receipt-counter.** Confirm takes a
+`SELECT ... FOR UPDATE` on the notice row FIRST, then (only once status is confirmed
+PENDING under that lock) calls the exact same `createLockedPaymentEntry` core
+`createPayment` uses, which takes the student lock and then the receipt-counter lock — the
+SAME order `lock-keys.ts` already documents for every other ledger write, now with the
+notice row lock added in FRONT of it, never after. Reject takes none of this: no
+transaction, no advisory lock, just one conditional `UPDATE ... WHERE status = 'PENDING'`.
+
+**Which guarantee is the DB's and which is the lock's, made explicit (user's own framing,
+plan item 1).** "A notice is decided at most once" is guaranteed ENTIRELY by Postgres's own
+row-level locking — confirm's `FOR UPDATE` and reject's conditional `UPDATE` both contend
+for the SAME row, so whichever commits first makes the other's re-evaluated `WHERE`/status
+check see a no-longer-PENDING row, no advisory lock needed for this specific invariant. The
+pre-existing student advisory lock (reused via `createLockedPaymentEntry`) remains necessary
+only for the SEPARATE, already-proven invariant it always protected: gap-free receipt
+numbering. The two invariants don't share a mechanism; they happen to compose cleanly
+because the notice lock is acquired and released strictly around the student lock's own
+acquisition, never nested the other way.
+
+**Mutation-checked, both failure modes instrumented, not assumed** (CLAUDE.md §7 item 8).
+Removing the notice row's `FOR UPDATE` clause: confirm-vs-reject failed 3/3 runs (the second
+request raced past the removed lock, read stale PENDING, and its own unconditional final
+`UPDATE` by id then hit the `no_redecision` trigger mid-transaction — a raw 500, not a clean
+409); confirm-vs-confirm failed 3/3 runs too, but via a DIFFERENT, easy-to-miss path: the
+pre-existing student lock and the duplicate-transfer guard (below) still happened to produce
+a 409 for the second request, just via the WRONG branch (the duplicate-transfer guard's
+message, not "already been confirmed") — the committed test asserts the specific message, not
+just "409", because a bare status-code assertion passed under the mutation for the wrong
+reason on the first attempt (see the test file's own comment on this). Restored: 4/4 runs,
+4/4 passed; `git diff` confirmed byte-identical to the committed feature.
+
+**Idempotency key lives on `payment_notices` itself, not just inherited from the created
+`ledgerEntry`** (plan item 2). Storing it directly, with its own partial unique index, gives
+two independent things: (a) a cheap, single-row comparison to detect "retry with the SAME key
+against an already-CONFIRMED notice" (replay) without a join, and (b) a second guarantee
+layer — a key already used to confirm a DIFFERENT notice collides on `payment_notices`' own
+index (`P2002`) even in the (currently unreachable, but not assumed away) case where it
+somehow never reached the `ledgerEntry` check. REJECTED notices never get a key (reject's DTO
+has none) — the column stays `null` forever on that branch, which is fine: nothing ever
+retries a reject.
+
+**Duplicate-transfer guard: reference normalized, not stored normalized.** `bankReference`
+is stored exactly as the parent typed it (trimmed only); the guard's SQL comparison applies
+the SAME normalization (trim, collapse internal whitespace, uppercase) to both the stored
+`reference` column and the incoming value, in SQL, so the stored data itself never needs a
+second "normalized" column. `createPayment` has no equivalent check at all — flagged in
+`docs/BACKLOG.md`, not fixed here (out of this step's scope; a plain desk payment has no
+notice to cross-check against).
+
+**Status codes.** `confirm` is `201` always (replay included, `Idempotent-Replayed: true`
+header on replay) — same contract as `createPayment`/`createRefund`, because it DOES create
+a new row (a `PAYMENT`). `reject` is `200` (`@HttpCode(HttpStatus.OK)`) — it mutates an
+existing row and creates nothing, same convention as `/me/homework/:id/complete` and
+`evaluations/:id/publish`. `createPaymentNotice` (the parent's own `POST`) is the POST
+default `201` — it does create a new row (the notice itself), just not a ledger entry.

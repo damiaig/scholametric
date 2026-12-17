@@ -8,6 +8,15 @@
   non-simple response headers from cross-origin JS by default otherwise. Not needed today: the
   web app is served same-origin.
 
+- v0.10 step 3c — `confirmPaymentNotice` 409s if an active (unreversed) `BANK_TRANSFER`
+  `PAYMENT` already exists under the same normalized bank reference (the duplicate-transfer
+  guard, SPEC_V0.10.md §4/§5). `createPayment` (`POST /fees/students/:id/payments`) has **no**
+  equivalent check — a Bursar recording a desk payment with a bank reference typed by hand
+  could create a genuine duplicate that the notice flow would have caught. Not fixed here: a
+  plain `POST .../payments` call has no notice to cross-check against, and this asymmetry was
+  explicit in the 3c build plan, not an oversight. If this becomes a real problem, the same
+  guard (same normalization, same "active payments only" scope) could be added there too.
+
 - v0.10 step 3b (plan review, open question 6) — **CLOSED, v0.10 step 3c**: `createPayment` and
   `createRefund`'s hand-rolled "student lock → idempotency pre-check → receipt-counter lock →
   insert" sequence has a third caller now (`confirmPaymentNotice`), the trigger condition this
