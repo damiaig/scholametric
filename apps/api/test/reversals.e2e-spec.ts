@@ -5,6 +5,7 @@ import { createTestApp } from "./utils/create-test-app";
 import { loginAs } from "./utils/login";
 import { deleteLedgerEntriesForStudents } from "./ledger-test-helpers";
 import { PrismaService } from "../src/prisma/prisma.service";
+import { FeesService } from "../src/fees/fees.service";
 
 const FAKE_ID = "00000000-0000-0000-0000-000000000000";
 
@@ -487,6 +488,105 @@ describe("POST /fees/entries/:id/reversal (e2e) — SPEC_V0.10.md §4/§5", () =
       // as insufficient credit, not some other error.
       expect(reversalRes.status).toBe(201);
       expect(refundRes.status).toBe(400);
+    }
+  });
+
+  // Review 3b-fix item 1(b) — the race above proves the student lock
+  // matters, but only probabilistically: it depends on the HTTP layer
+  // happening to dispatch both requests closely enough together that
+  // their advisory-lock attempts actually overlap. This one forces the
+  // overlap deterministically with a NEW seam (testHookAfterReversalGuardCheck,
+  // fees.service.ts), placed AFTER the dependent-refund guard — NOT
+  // instead of it. That placement is deliberate: it isolates the STUDENT
+  // LOCK's own contribution. The guard's own correctness (does it refuse
+  // when it should) is a SEPARATE, already-deterministic property, proven
+  // by the plain sequential "409s reversing the payment/adjustment while
+  // the refund stands" tests above with no seam involved at all — see
+  // item 1(c) in the build report for the re-verification of that claim.
+  //
+  // Sequence: the reversal is sent first and its own hook flips
+  // `reversalReachedSeam` the instant it's entered (synchronously, before
+  // any wait) — the test polls for that flag before ever sending the
+  // refund, so the guard is guaranteed to have already run against
+  // pre-refund state, removing any ordering ambiguity between the two
+  // requests. Once the refund is sent, the hook polls (up to 1s) for the
+  // refund's OWN response to settle.
+  //
+  // With the student lock intact, the refund's transaction cannot even
+  // acquire the (still-held) advisory lock until the reversal's
+  // transaction commits — so `refundSettled` can never flip true inside
+  // the 1s window, the poll always exhausts it, the reversal commits
+  // alone, and only THEN does the refund proceed, now correctly reading
+  // zero credit (the payment it depended on is gone) and 400ing. With the
+  // lock removed, nothing stops the refund's transaction from running (and
+  // committing) while the reversal is paused mid-transaction — it reads
+  // the STILL-active payment, succeeds well under 1s, flips
+  // `refundSettled` quickly, the reversal's poll returns early, and the
+  // reversal proceeds to insert regardless (there is no re-check after the
+  // pause) — both succeed, an actual overdraw. Mutation-checked at 10/10
+  // runs (see the build report).
+  it("[deterministic] concurrency — refund vs. payment-reversal race: the student lock serializes them so exactly one succeeds", async () => {
+    const originalHook = FeesService.testHookAfterReversalGuardCheck;
+    try {
+      const student = await createScratchStudent();
+      const payment = await createPaymentViaApi(student.id, 2_000_00);
+
+      let reversalReachedSeam = false;
+      let refundSettled = false;
+
+      FeesService.testHookAfterReversalGuardCheck = async () => {
+        reversalReachedSeam = true;
+        const deadline = Date.now() + 1000;
+        while (!refundSettled && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+      };
+
+      // supertest's Test object is lazy: superagent only actually dispatches
+      // the request on the FIRST .then()/.catch()/await call (request-base.js's
+      // `then` memoizes `_fullfilledPromise` and calls `self.end()` only then
+      // — a second .then() later just reuses that same memoized promise, so
+      // this is safe, not a double-send). Without this immediate .then(),
+      // the reversal would sit completely undispatched for the entire poll
+      // below, since nothing touches `reversalPromise` until the final
+      // Promise.all further down — the poll would then time out every time,
+      // for a reason that has nothing to do with the lock.
+      const reversalPromise = request(app.getHttpServer())
+        .post(`/api/v1/fees/entries/${payment.id}/reversal`)
+        .set(auth(sunriseAdminToken))
+        .send({ reason: "Race" })
+        .then((res) => res);
+
+      // Generous: in every measured run the hook fired within single-digit
+      // milliseconds once the request was actually dispatched (this is NOT
+      // a performance bound — it's a "did the request even arrive"
+      // visibility window). Costs nothing in the normal case, since the
+      // loop exits the instant the flag flips.
+      const seamDeadline = Date.now() + 10_000;
+      while (!reversalReachedSeam && Date.now() < seamDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      expect(reversalReachedSeam).toBe(true);
+
+      const refundPromise = request(app.getHttpServer())
+        .post(`/api/v1/fees/students/${student.id}/refunds`)
+        .set(auth(sunriseAdminToken))
+        .send({ amountKobo: 2_000_00, method: "CASH", reference: "x", reason: "x", idempotencyKey: randomUUID() })
+        .then((res) => {
+          refundSettled = true;
+          return res;
+        });
+
+      const [reversalRes, refundRes] = await Promise.all([reversalPromise, refundPromise]);
+
+      const refundSucceeded = refundRes.status === 201;
+      const reversalSucceeded = reversalRes.status === 201;
+      expect(refundSucceeded && reversalSucceeded).toBe(false);
+      expect(reversalSucceeded).toBe(true);
+      expect(refundSucceeded).toBe(false);
+      expect(refundRes.status).toBe(400);
+    } finally {
+      FeesService.testHookAfterReversalGuardCheck = originalHook;
     }
   });
 });

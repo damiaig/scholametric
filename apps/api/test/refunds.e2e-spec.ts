@@ -145,6 +145,29 @@ describe("POST /fees/students/:id/refunds (e2e) — SPEC_V0.10.md §2/§4/§5", 
     expect(blank.status).toBe(400);
   });
 
+  // Review 3b-fix item 5(b) — payments.e2e-spec.ts has the equivalent
+  // reference-length case (see "CASH with a 201-character reference — 400");
+  // refunds never got one, nor one for reason's own @MaxLength(500).
+  it("400s a reference over 200 characters", async () => {
+    const student = await createScratchStudent();
+    await givePaymentCredit(student.id, 5_000_00);
+    const response = await request(app.getHttpServer())
+      .post(`/api/v1/fees/students/${student.id}/refunds`)
+      .set(auth(sunriseAdminToken))
+      .send({ amountKobo: 1_00, method: "CASH", reference: "x".repeat(201), reason: "x", idempotencyKey: randomUUID() });
+    expect(response.status).toBe(400);
+  });
+
+  it("400s a reason over 500 characters", async () => {
+    const student = await createScratchStudent();
+    await givePaymentCredit(student.id, 5_000_00);
+    const response = await request(app.getHttpServer())
+      .post(`/api/v1/fees/students/${student.id}/refunds`)
+      .set(auth(sunriseAdminToken))
+      .send({ amountKobo: 1_00, method: "CASH", reference: "x", reason: "x".repeat(501), idempotencyKey: randomUUID() });
+    expect(response.status).toBe(400);
+  });
+
   it("400s an amount exceeding the account's credit, and 400s any refund on an account with no credit at all", async () => {
     const studentWithCredit = await createScratchStudent();
     await givePaymentCredit(studentWithCredit.id, 1_000_00);
@@ -429,6 +452,70 @@ describe("POST /fees/students/:id/refunds (e2e) — SPEC_V0.10.md §2/§4/§5", 
 
       const totalRefunded = await prisma.ledgerEntry.aggregate({ where: { studentId: student.id, type: "REFUND" }, _sum: { amountKobo: true } });
       expect(totalRefunded._sum.amountKobo).toBe(700_00);
+    });
+
+    // Review 3b-fix item 1(a) — the test above proves the student lock
+    // matters, but only probabilistically (it depends on both requests'
+    // credit checks landing within the same narrow, unforced window). This
+    // one forces that window open deterministically, reusing the EXISTING
+    // testHookAfterIdempotencyPrecheck seam (no new hook needed, unlike
+    // item 1(b) below): whichever request's transaction reaches the hook
+    // FIRST waits (up to 1s) for a second arrival; whichever reaches it
+    // SECOND signals the first to stop waiting immediately.
+    //
+    // With the student lock intact, the second request's transaction
+    // cannot even REACH the hook until the first one's transaction has
+    // fully committed (Postgres's pg_advisory_xact_lock blocks entry, not
+    // just this hook) — so the first call's wait always exhausts its full
+    // 1s timeout, the first refund commits alone, and only THEN does the
+    // second reach the hook, now reading reduced credit, correctly 400ing.
+    // With the lock removed, nothing stops the second request from
+    // reaching the hook almost immediately — its signal resolves the
+    // first's wait well under 1s, and both proceed to read the SAME
+    // pre-commit credit and both succeed. The two outcomes are
+    // distinguished by whether the first call's wait exhausts ~1s or
+    // returns almost immediately, not by any OS/connection-pool timing
+    // luck — mutation-checked at 10/10 runs (see the build report).
+    it("[deterministic] two refunds, DIFFERENT keys, same student, each within credit but the sum exceeding it: the student lock serializes them so exactly one succeeds", async () => {
+      const originalHook = FeesService.testHookAfterIdempotencyPrecheck;
+      try {
+        const student = await createScratchStudent();
+        await givePaymentCredit(student.id, 1_000_00);
+
+        let arrivals = 0;
+        let releaseFirstWait: (() => void) | undefined;
+        const secondArrived = new Promise<void>((resolve) => {
+          releaseFirstWait = resolve;
+        });
+
+        FeesService.testHookAfterIdempotencyPrecheck = async () => {
+          arrivals += 1;
+          if (arrivals === 1) {
+            await Promise.race([secondArrived, new Promise<void>((resolve) => setTimeout(resolve, 1000))]);
+          } else {
+            releaseFirstWait?.();
+          }
+        };
+
+        const [first, second] = await Promise.all([
+          request(app.getHttpServer())
+            .post(`/api/v1/fees/students/${student.id}/refunds`)
+            .set(auth(sunriseAdminToken))
+            .send({ amountKobo: 700_00, method: "CASH", reference: "x", reason: "x", idempotencyKey: randomUUID() }),
+          request(app.getHttpServer())
+            .post(`/api/v1/fees/students/${student.id}/refunds`)
+            .set(auth(sunriseAdminToken))
+            .send({ amountKobo: 700_00, method: "CASH", reference: "x", reason: "x", idempotencyKey: randomUUID() }),
+        ]);
+
+        const statuses = [first.status, second.status].sort();
+        expect(statuses).toEqual([201, 400]);
+
+        const totalRefunded = await prisma.ledgerEntry.aggregate({ where: { studentId: student.id, type: "REFUND" }, _sum: { amountKobo: true } });
+        expect(totalRefunded._sum.amountKobo).toBe(700_00);
+      } finally {
+        FeesService.testHookAfterIdempotencyPrecheck = originalHook;
+      }
     });
 
     describe("deterministic P2002 recovery (test seam, not a race)", () => {

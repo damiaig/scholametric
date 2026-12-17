@@ -68,6 +68,12 @@ export class FeesService {
   // createPayment's own call site for why this exists.
   static testHookAfterIdempotencyPrecheck: () => Promise<void> = async () => {};
 
+  // 3b-fix item 1(b) — TEST SEAM, no-op in production. Same reasoning as
+  // testHookAfterIdempotencyPrecheck above (static, not instance: FeesService
+  // is request-scoped). Called from reverseEntry, after the dependent-refund
+  // guard, before the REVERSAL insert. See reverseEntry's own call site.
+  static testHookAfterReversalGuardCheck: () => Promise<void> = async () => {};
+
   // GET /fees/students (SPEC_V0.10.md §5) — the Bursar's own, narrower
   // lookup. Deliberately NOT a call into StudentsService: the Bursar must
   // never reach GET /students, so this stays its own query with its own,
@@ -706,7 +712,15 @@ export class FeesService {
           termIds.length > 0 ? await tx.term.findMany({ where: { schoolId, id: { in: termIds } }, orderBy: { startsOn: "asc" } }) : [];
         const fifo = computeFifoTermBreakdown(aggregate, terms.map((term) => term.id));
         if (BigInt(dto.amountKobo) > fifo.creditKobo) {
-          throw new BadRequestException(`Amount exceeds the account's available credit of ${fifo.creditKobo} kobo.`);
+          // Review 3b-fix item 4 — fifo.creditKobo is deliberately NOT
+          // floored at 0 (see computeFifoTermBreakdown's own comment); a
+          // negative value is a real, documented state (e.g. a payment
+          // reversed after its refund), but it reads as a confusing
+          // negative "available credit" in an error message. max(0, ...)
+          // here is display-only — the comparison above still uses the
+          // raw, unfloored value.
+          const displayCreditKobo = fifo.creditKobo < 0n ? 0n : fifo.creditKobo;
+          throw new BadRequestException(`Amount exceeds the account's available credit of ${displayCreditKobo} kobo.`);
         }
 
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${receiptCounterLockKey(schoolId)}))`;
@@ -824,6 +838,17 @@ export class FeesService {
           );
         }
       }
+
+      // 3b-fix item 1(b) — TEST SEAM, no-op in production. Positioned
+      // deliberately AFTER the guard above, not instead of it: the guard's
+      // own correctness (does it refuse when it should) is already proven
+      // deterministically by the plain sequential 409 tests in
+      // reversals.e2e-spec.ts, with no seam needed. This hook exists only
+      // to make the STUDENT LOCK's role provable without it: it gives a
+      // concurrent createRefund call a deterministic window, while this
+      // transaction still holds (or, under the mutation, doesn't hold) the
+      // advisory lock, to attempt to commit before this reversal inserts.
+      await FeesService.testHookAfterReversalGuardCheck();
 
       try {
         const created = await tx.ledgerEntry.create({
