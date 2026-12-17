@@ -3307,13 +3307,20 @@ entryDate?, idempotencyKey }`.
 **Response**: always `201`, replay signaled by `Idempotent-Replayed: true` — identical
 contract to payments, same reasoning (audit-write-before-response ordering). `400` if
 `amountKobo` exceeds the account's current credit — one message covers both "exceeds
-credit" and "no credit at all" (the latter is just `creditKobo <= 0`). The credit
+credit" and "no credit at all" (the latter is just `creditKobo <= 0`); the credit figure
+quoted in the message is clamped to `max(0, creditKobo)` for display, since the
+underlying `creditKobo` is deliberately not floored at 0 (see `computeFifoTermBreakdown`'s
+own comment — a negative value is a real state, e.g. a payment reversed after its refund,
+but reads as a confusing negative "available credit" to a user) — the comparison itself
+still uses the raw, unfloored value. The credit
 check reuses `aggregateLedgerForStudent` + `computeFifoTermBreakdown` — the exact
 functions `GET .../ledger` calls, not a second implementation — under the per-student
 lock, before the receipt-counter lock. (SPEC_V0.10.md §5 doesn't name a status code for
-this case; `400` was chosen as the ordinary validation-failure code, not `409`, since
-nothing about the *request* conflicts with anything — a later request for a smaller
-amount, or after more credit accrues, can succeed.) `refundNumber` is sequential per
+this case. This deviates from this project's own default of "`409` if the spec is
+silent": `400` was chosen instead for consistency with `createAdjustment`'s own existing
+"amount exceeds the cap" check, which is also `400` — see `docs/DECISIONS.md`,
+2026-12-15, for why the original "nothing about the request conflicts" framing was
+dropped.) `refundNumber` is sequential per
 school, gap-free for every refund that actually commits, from the same
 `receipt_counters` row Step 3a added (`last_refund_number`, a separate counter from
 payments' `last_number`). Writes an `audit_logs` row (`"ledgerEntry"`/`"refund"`) —

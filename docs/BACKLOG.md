@@ -8,6 +8,70 @@
   non-simple response headers from cross-origin JS by default otherwise. Not needed today: the
   web app is served same-origin.
 
+- v0.10 step 3b (plan review, open question 6): `createPayment` and `createRefund` now each
+  hand-roll the identical "student lock → idempotency pre-check → receipt-counter lock → insert"
+  sequence independently, not a shared helper — two instances of the same shape was judged not
+  enough to justify the abstraction yet. Revisit extracting a shared locked-money-movement helper
+  if/when a THIRD such method (payment, refund, and one more) is ever added.
+
+- v0.10 step 3b fix round 2 (2026-12-16): the dependent-refund guard's soundness (DECISIONS.md,
+  2026-12-16) depends on every active adjustment staying `<= ` its term's charge, and that
+  precondition is enforced only by `createAdjustment`'s application-level cap — there is no DB
+  constraint backing it. If charge reversal is ever allowed, or the cap logic changes, re-evaluate
+  the guard. The alternative, if the precondition ever stops holding: a FIFO-simulation guard —
+  append a synthetic REVERSAL row for the entry being reversed, run `computeFifoTermBreakdown` on
+  the resulting set, and reject if the resulting `creditKobo < 0`.
+
+- v0.10 step 3b fix round 2 (2026-12-16/17) — four full-suite CLAUDE.md §7 item 10 runs hit real
+  failures across two evenings, none in this round's changes. Full forensic writeup:
+  DECISIONS.md, 2026-12-16/17 ("four full-suite failures, two root causes, neither a
+  regression"). Final causes:
+  - **Battery-forced hibernate** (one run: 5 failed suites / 47 failed tests —
+    `audit-logs.e2e-spec.ts`, `student-guardians-lock-timeout.e2e-spec.ts`, `guardians.e2e-
+    spec.ts`, plus two lost to log truncation — `POST /api/v1/students` 409 admission-number
+    collisions). The machine ran on battery down to 1% and macOS forced a 'Low Power Sleep' →
+    hibernate from 12:21 to 21:08 (+0100) — 8h46m, matching this run's own reported `Time:
+    31764.064s` (8.82h) almost exactly (`pmset -g log`). No `caffeinate` flag prevents a
+    critical-battery-forced hibernate. The admission-number collision is a downstream artifact
+    of resuming mid-request after an 8.8-hour hibernate, not a generator bug —
+    `generateAdmissionNumber` was checked directly and ruled out (every fixture admission
+    number in this suite is already exactly 4 digits, so there's no ordering ambiguity for it to
+    mishandle), and `guardians.e2e-spec.ts` passed 17/17 in isolation immediately after with no
+    code changes. Closed: no further admission-number-generation investigation needed.
+  - **Postgres checkpoint stalls under host/Docker-VM memory pressure** (three runs:
+    `timetable-slots.e2e-spec.ts` 10/10 independent 30s timeouts + non-exit, 301.386s;
+    `exams-publish.e2e-spec.ts` 8/8 independent 30s timeouts + non-exit, 241.845s — both passing
+    clean and fast alone immediately after). Not sleep (`pmset -g log` clean throughout;
+    `caffeinate -dims -s` held `PreventSystemSleep` continuously). `docker logs scholametric-
+    postgres-1` shows a periodic checkpoint (`checkpoint_timeout`, ~5 min) stalling for ~190
+    seconds writing only ~11% of `shared_buffers` (normally sub-second) during two timed
+    incidents (`21:36:53→21:40:05`, 192.452s; `22:26:43→22:29:53`, 189.673s), with real
+    `canceling statement due to lock timeout` errors landing inside the second window
+    (`22:28:11`-`22:28:16`). `docker stats` showed every container far under its own memory
+    limit (postgres at 1.38% of a 7.748 GiB Docker-VM limit that alone reserves nearly half the
+    host's 16 GB) — the contention is host-vs-Docker-VM I/O/paging, not anything inside a
+    container. Explains the "different file every time" pattern (pure timing coincidence with
+    the ~5-minute checkpoint clock) and why every implicated file passes clean and fast alone.
+    All three of this round's touched files (`refunds`/`reversals`/`payments-property.e2e-
+    spec.ts`) passed clean in every run across all four incidents, and a `--detectOpenHandles`
+    run passed 66/66 suites / 930/930 tests clean with zero warnings — ruling out a leak in this
+    round's new code.
+  - A fourth run's single spurious 401 in `grades-publish.e2e-spec.ts` is the separate,
+    already-tracked 2026-12-12 unexplained-401-under-load class — unrelated to either cause
+    above.
+  - **Fix applied**: CLAUDE.md §7 item 12 extended with a swap-usage gate (<50%, else stop and
+    tell the user to restart the Mac). **Still not fully resolved as a recurrence risk** — next
+    step (deferred, not yet run) is two clean full runs under good conditions (AC power, swap
+    <50%, only VS Code + Docker open), then one `--detectOpenHandles` run, and if it still
+    stalls under those conditions, the same suite on `main` (`0b19c42`) under identical
+    conditions to establish a baseline before suspecting this round's code. No `--forceExit`
+    anywhere — would hide a real leak if one exists.
+  - Unrelated, unexplained: during this round's earlier 11-seed re-verification sweep (not a
+    full-suite run), a single 201ms-duration failure occurred in `payments-property.e2e-
+    spec.ts`'s first, unmodified test, on seed 7's first attempt — passed clean on immediate
+    retry, has not recurred since, and was never reproduced closely enough to pin an exact
+    cause. Logged here unexplained rather than guessed at.
+
 ## 2026-12-14 — a stuck jest process and a rejected hypothesis: NOT two overlapping e2e runs
 While verifying `payments-property.e2e-spec.ts`'s new seeded PRNG (an UNREQUESTED extra check,
 not part of the step 3a deliverable itself — two same-seed runs, then a different-seed run),
