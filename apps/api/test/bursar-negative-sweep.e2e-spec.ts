@@ -77,6 +77,9 @@ describe("BURSAR negative sweep (e2e) — SPEC_V0.10.md §5", () => {
     // v0.10 step 3a — §5's table: reversals are Admin/Proprietor only,
     // never Bursar.
     { method: "post", path: `/api/v1/fees/entries/${FAKE_ID}/reversal`, body: {} },
+    // v0.10 step 3b — §5's table: refunds are Admin/Proprietor only,
+    // never Bursar (unlike payments).
+    { method: "post", path: `/api/v1/fees/students/${FAKE_ID}/refunds`, body: {} },
   ];
 
   it.each(WRITE_ROUTES)("$method $path is 403 for a BURSAR token", async ({ method, path, body }) => {
@@ -200,6 +203,8 @@ describe("BURSAR negative sweep (e2e) — SPEC_V0.10.md §5", () => {
     { method: "post", path: `/api/v1/fees/students/${FAKE_ID}/adjustments` },
     // v0.10 step 3a — reversals are Admin/Proprietor only, never Bursar.
     { method: "post", path: `/api/v1/fees/entries/${FAKE_ID}/reversal` },
+    // v0.10 step 3b — refunds are Admin/Proprietor only, never Bursar.
+    { method: "post", path: `/api/v1/fees/students/${FAKE_ID}/refunds` },
   ];
 
   it.each(FEES_ADMIN_ONLY_WRITE_ROUTES)(

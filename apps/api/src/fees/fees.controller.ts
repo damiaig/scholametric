@@ -14,6 +14,7 @@ import { ListFeesStudentsQueryDto } from "./dto/list-fees-students-query.dto";
 import { GenerateChargesDto } from "./dto/generate-charges.dto";
 import { CreateAdjustmentDto } from "./dto/create-adjustment.dto";
 import { CreatePaymentDto } from "./dto/create-payment.dto";
+import { CreateRefundDto } from "./dto/create-refund.dto";
 import { ReverseEntryDto } from "./dto/reverse-entry.dto";
 
 // v0.10 step 1/2 (SPEC_V0.10.md §5/§6) — the role matrix for everything
@@ -128,6 +129,25 @@ export class FeesController {
     @Res({ passthrough: true }) res: Response,
   ) {
     const { record, replayed } = await this.feesService.createPayment(id, dto, user);
+    if (replayed) {
+      res.setHeader("Idempotent-Replayed", "true");
+    }
+    return record;
+  }
+
+  // v0.10 step 3b — §5's table: refunds are Admin/Proprietor only, never
+  // Bursar (unlike payments). Same 201-always + Idempotent-Replayed
+  // header contract as createPayment, same reasoning.
+  @Roles(UserRole.PROPRIETOR, UserRole.SCHOOL_ADMIN)
+  @Audit("ledgerEntry", "refund")
+  @Post("students/:id/refunds")
+  async createRefund(
+    @Param("id", ParseUUIDPipe) id: string,
+    @Body() dto: CreateRefundDto,
+    @CurrentUser() user: AuthenticatedUser,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const { record, replayed } = await this.feesService.createRefund(id, dto, user);
     if (replayed) {
       res.setHeader("Idempotent-Replayed", "true");
     }

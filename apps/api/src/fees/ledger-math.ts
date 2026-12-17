@@ -129,3 +129,40 @@ export function computeFifoTermBreakdown(rows: LedgerAggregateRow[], termIdsOlde
 
   return { perTerm, creditKobo: pool };
 }
+
+// v0.10 step 3b (SPEC_V0.10.md §5) — "a payment cannot be reversed while a
+// refund depends on it," generalized: an ADJUSTMENT reversal overdraws the
+// same way a PAYMENT reversal does (restoring a discount increases debt
+// exactly like undoing a payment does — both have baseSign -1n, so
+// signedContribution(REVERSAL-of-either) is identically +1n*amount; see
+// baseSign/signedContribution above). REFUND and REVERSAL-of-REFUND targets
+// never reach this function — reversing either only ever ADDS to available
+// credit, never overdraws it.
+//
+// Deliberately flat/term-agnostic, NOT a per-term FIFO simulation (unlike
+// computeFifoTermBreakdown's creditKobo): reversing a PAYMENT or ADJUSTMENT
+// adds the same amount back to `balance` regardless of which term(s) a FIFO
+// redistribution would touch, so this simple, unfloored balance identity is
+// enough on its own — see DECISIONS.md (2026-12-15) for the formula and
+// the worked examples this is tested against. This function calls
+// computeBalance only, never computeFifoTermBreakdown, so creditKobo's own
+// not-floored-at-0 behavior (confirmed above) is not a concern here — it
+// never enters this calculation at all.
+export function wouldReversalOverdrawRefunds(
+  rows: LedgerAggregateRow[],
+  // Accepted but not branched on: reversing either type adds
+  // reversedAmountKobo back to balance identically (both PAYMENT and
+  // ADJUSTMENT have baseSign -1n). Typed to exactly these two so a
+  // caller can't pass REFUND/REVERSAL by mistake — this function must
+  // never be asked to guard reversing either of those.
+  _reversedType: "PAYMENT" | "ADJUSTMENT",
+  reversedAmountKobo: bigint,
+): boolean {
+  const balance = computeBalance(rows);
+  const activeRefundsNet =
+    sumWhere(rows, (r) => r.type === LedgerEntryType.REFUND) -
+    sumWhere(rows, (r) => r.type === LedgerEntryType.REVERSAL && r.reversedType === LedgerEntryType.REFUND);
+  const balanceWithoutRefunds = balance + reversedAmountKobo - activeRefundsNet;
+  const cap = balanceWithoutRefunds < 0n ? -balanceWithoutRefunds : 0n;
+  return activeRefundsNet > cap;
+}

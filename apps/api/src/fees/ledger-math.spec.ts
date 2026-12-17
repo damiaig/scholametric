@@ -1,5 +1,5 @@
 import { LedgerEntryType } from "@prisma/client";
-import { computeBalance, computeFifoTermBreakdown, type LedgerAggregateRow } from "./ledger-math";
+import { computeBalance, computeFifoTermBreakdown, wouldReversalOverdrawRefunds, type LedgerAggregateRow } from "./ledger-math";
 
 const T1 = "term-1";
 const T2 = "term-2";
@@ -197,6 +197,71 @@ describe("computeFifoTermBreakdown — SPEC_V0.10.md §5", () => {
     const breakdown = computeFifoTermBreakdown(rows, [T1, T2, T3]);
     const sumOutstanding = breakdown.perTerm.reduce((sum, t) => sum + t.outstandingKobo, 0n);
     expect(sumOutstanding - breakdown.creditKobo).toBe(computeBalance(rows));
+  });
+});
+
+describe("wouldReversalOverdrawRefunds — SPEC_V0.10.md §5, v0.10 step 3b", () => {
+  it("no refund exists: reversing a payment or an adjustment is always safe", () => {
+    const rows = [row(LedgerEntryType.CHARGE, 10_000_00, { termId: T1 }), row(LedgerEntryType.PAYMENT, 5_000_00)];
+    expect(wouldReversalOverdrawRefunds(rows, "PAYMENT", 5_000_00n)).toBe(false);
+  });
+
+  it("a refund fully within the credit a payment provided: reversing that payment overdraws", () => {
+    // 10,000 charged, 15,000 paid (5,000 credit), 3,000 refunded (2,000
+    // credit left). Reversing the 15,000 payment would leave: 10,000
+    // charged, 0 paid, 3,000 still refunded — a 3,000 overdraw.
+    const rows = [
+      row(LedgerEntryType.CHARGE, 10_000_00, { termId: T1 }),
+      row(LedgerEntryType.PAYMENT, 15_000_00),
+      row(LedgerEntryType.REFUND, 3_000_00),
+    ];
+    expect(wouldReversalOverdrawRefunds(rows, "PAYMENT", 15_000_00n)).toBe(true);
+  });
+
+  it("reversing an ADJUSTMENT overdraws too — restoring a discount increases debt exactly like undoing a payment", () => {
+    // 10,000 charged, 4,000 discounted (6,000 effective), 6,000 paid in
+    // full, then a 2,000 refund request... no: construct credit first.
+    // 10,000 charged, 4,000 discounted (6,000 effective), 8,000 paid
+    // (2,000 credit), 2,000 refunded (0 credit left). Reversing the
+    // 4,000 adjustment restores the full 10,000 charge: 10,000 charged,
+    // 8,000 paid, 2,000 still refunded -> a 2,000 overdraw.
+    const rows = [
+      row(LedgerEntryType.CHARGE, 10_000_00, { termId: T1 }),
+      row(LedgerEntryType.ADJUSTMENT, 4_000_00, { termId: T1 }),
+      row(LedgerEntryType.PAYMENT, 8_000_00),
+      row(LedgerEntryType.REFUND, 2_000_00),
+    ];
+    expect(wouldReversalOverdrawRefunds(rows, "ADJUSTMENT", 4_000_00n)).toBe(true);
+  });
+
+  it("a reversed refund frees the guard — reversing the payment is safe again", () => {
+    const rows = [
+      row(LedgerEntryType.CHARGE, 10_000_00, { termId: T1 }),
+      row(LedgerEntryType.PAYMENT, 15_000_00),
+      row(LedgerEntryType.REFUND, 3_000_00),
+      row(LedgerEntryType.REVERSAL, 3_000_00, { reversedType: LedgerEntryType.REFUND }),
+    ];
+    expect(wouldReversalOverdrawRefunds(rows, "PAYMENT", 15_000_00n)).toBe(false);
+  });
+
+  // Multi-term coverage: the CURRENT state's own FIFO creditKobo is 0 (the
+  // refund is already fully absorbed, nothing currently outstanding or in
+  // credit) — proving that "creditKobo is currently 0" is NOT by itself
+  // evidence that reversing the payment is safe; the dedicated check still
+  // (correctly) blocks it, because removing the payment would leave the
+  // 500 refund with nothing behind it.
+  it("multi-term: a currently-zero FIFO credit does not mean a payment is safe to reverse", () => {
+    const rows = [
+      row(LedgerEntryType.CHARGE, 10_00, { termId: T1 }),
+      row(LedgerEntryType.CHARGE, 10_00, { termId: T2 }),
+      row(LedgerEntryType.PAYMENT, 18_00),
+      row(LedgerEntryType.REFUND, 5_00),
+    ];
+    // pool = 18-5=13, T1 applied 10 (pool 3), T2 applied 3 (pool 0). creditKobo = 0 — looks "fully settled."
+    const withRefund = computeFifoTermBreakdown(rows, [T1, T2]);
+    expect(withRefund.creditKobo).toBe(0n);
+
+    expect(wouldReversalOverdrawRefunds(rows, "PAYMENT", 18_00n)).toBe(true);
   });
 });
 

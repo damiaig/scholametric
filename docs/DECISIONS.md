@@ -9683,3 +9683,336 @@ that clears a header. The existing audit-count-right-after-the-response assertio
 polling before this fix either, by the way — they were just quietly relying on undefined
 ordering that happened to resolve fast enough locally every time it was run; this is now a
 guarantee, not a coincidence of timing.
+
+## 2026-12-15 — v0.10 step 3b: the dependent-refund invariant, precisely, and the "is REFUND-only guard right" correction
+The round-3-era plan said "a payment cannot be reversed while a refund depends on it" and left
+ADJUSTMENT out of the guard. That was wrong: reversing an ADJUSTMENT restores the discount it
+gave, which increases debt exactly the same way undoing a PAYMENT does (both `CHARGE`-reducing
+types have `baseSign` `-1n` in `ledger-math.ts`, so `signedContribution` for a REVERSAL of
+either is identically `+1n * amount`). Only REFUND and REVERSAL-of-REFUND targets are exempt —
+reversing either only ever adds credit back, never consumes it.
+
+**The invariant** (`wouldReversalOverdrawRefunds`, `ledger-math.ts`), using the same aggregate
+`getLedger` already builds (`aggregateLedgerForStudent`), not a second implementation:
+```
+activeRefundsNet        = sum(REFUND) - sum(REVERSAL of REFUND)
+balance                 = computeBalance(aggregate)                          [existing function]
+balance_post             = balance + reversedAmountKobo   (reversing PAYMENT or ADJUSTMENT
+                                                             both add the amount back identically)
+balanceWithoutRefunds    = balance_post - activeRefundsNet
+cap                      = balanceWithoutRefunds < 0 ? -balanceWithoutRefunds : 0
+REJECT (409) when        activeRefundsNet > cap
+```
+In words: `balanceWithoutRefunds` is what the balance would be, post-reversal, if no refund had
+ever been taken out — i.e. the credit that existed before any refund. The reversal is only safe
+if the net amount actually refunded never exceeded that figure.
+
+**Deliberately flat/term-agnostic, not a per-term FIFO simulation.** `computeFifoTermBreakdown`'s
+own `creditKobo` is **not floored at 0** — confirmed by reading the function: `pool` is returned
+directly as `creditKobo` with no clamping anywhere, and its own existing comment already
+documents the negative-credit case on purpose (a payment reversed after its refund). Since this
+guard never calls `computeFifoTermBreakdown` at all (only `computeBalance`), that non-flooring
+behavior doesn't need re-deriving here — it simply never enters the calculation. An earlier draft
+of this entry claimed the flat check is "strictly more conservative than a full FIFO simulation,
+never less" and tried to construct a worked example proving it. That claim was never actually
+verified and, on working through the algebra properly (`unsafe ⟺ activeRefundsNet > max(0,
+-(balance_post - activeRefundsNet))`, which does not reduce to a clean `balance_post > 0`
+comparison in general), turned out not to obviously hold — found before it shipped, not after.
+Retracted; not required by the brief, and the test suite doesn't claim it either. What IS tested
+(`ledger-math.spec.ts`): the guard's own four direct scenarios (no-refund safe, refund-within-
+payment-credit unsafe, ADJUSTMENT-reversal unsafe, reversed-refund re-frees it) plus one
+multi-term case showing that a currently-zero `creditKobo` is not by itself evidence that a
+reversal is safe — the dedicated check still catches it.
+
+**2026-12-16 — the retraction above was about the WRONG comparison; here is the right one, proven.**
+`payments-property.e2e-spec.ts`'s extended walk (3b-fix round 2) found a real sequence where the
+guard correctly allows two reversals (one PAYMENT, one ADJUSTMENT) and `creditKobo` still ends up
+at `-171244` — at first glance a counterexample to the guard's soundness. It wasn't: the walk had
+seeded its two ADJUSTMENTs directly via Prisma, 610,690 kobo of them against a 5,000 kobo charge —
+a state `createAdjustment`'s own cap (`chargedKobo - netAdjustedKobo`, `fees.service.ts`) rejects
+on the real endpoint every time (verified directly: all three orderings of the exact 415180/195510
+amounts against the exact 5000 charge 400 with "Amount exceeds the ... kobo still charged for this
+term after existing adjustments" — see `adjustments.e2e-spec.ts`'s own "400s an amount over the
+remaining net charge for this term (the cap)" for the same check in the suite). Fixed in the walk,
+not the guard (see the next entry) — but this is also the occasion to state and prove the guard's
+actual soundness condition, since the retraction above left it an open question.
+
+**Soundness condition: `wouldReversalOverdrawRefunds` is sound exactly when every term's net
+adjustments never exceed that term's charges** — i.e. `netAdjustedKobo_t <= chargedKobo_t` for
+every term `t`, at all times. This is not an assumption this guard has to make on faith: it is
+exactly the invariant `createAdjustment`'s own per-term cap enforces on every write path that can
+change `netAdjustedKobo_t` (new ADJUSTMENT rows) or `chargedKobo_t` (new CHARGE rows, which only
+ever grow it) — a REVERSAL of an ADJUSTMENT only ever *decreases* `netAdjustedKobo_t`, which can
+only help the inequality, never break it. So as long as every ADJUSTMENT is created through the
+real endpoint (never seeded directly past its cap, as the walk's bug did), the invariant holds at
+every point in the ledger's history, in every term, by induction over writes.
+
+**The proof, given that invariant.** Let `P` = `netPaymentsKobo` and `R` = `netRefundsKobo`
+(global, summed over all terms — the same two quantities `computeFifoTermBreakdown` computes), and
+let `a` be the amount of the entry being reversed. `R >= 0` and `P >= 0` always (each is a sum of
+non-negative active amounts). Expanding `computeBalance` by `signedContribution` (CHARGE and
+REFUND are `+1`, ADJUSTMENT and PAYMENT are `-1`, a REVERSAL flips its target's sign):
+```
+balance = chargedKobo - netAdjustedKobo - P + R
+```
+Substituting into the guard's own formula (`balanceWithoutRefunds = balance + a - R`,
+`cap = max(0, -balanceWithoutRefunds)`, reject iff `R > cap`) and writing
+`X = netAdjustedKobo - chargedKobo` (which the invariant above makes `<= 0`, globally, as a sum of
+per-term values that are each `<= 0`):
+```
+cap = max(0, X + P - a)
+```
+**Reversing a PAYMENT of amount `a`:** `a` is one of the active payments already counted inside
+`P`, so `P - a >= 0` always (removing one non-negative addend from a sum of non-negative addends
+never makes it negative). Since `X <= 0`, `X + P - a <= P - a`, so `cap <= max(0, P-a) = P-a`.
+Guard-allowed means `R <= cap <= P - a`, i.e. `R <= P - a`. FIFO's own pool after this reversal is
+exactly `P_post - R = (P - a) - R >= 0`.
+
+**Reversing an ADJUSTMENT of amount `a`:** `P` is untouched by this reversal (`P_post = P`).
+`X <= 0` and `a >= 0`, so `X - a <= 0`, hence `X + P - a <= P`, so `cap <= max(0, P) = P` (since
+`P >= 0`). Guard-allowed means `R <= cap <= P`, i.e. `R <= P`. FIFO's pool after this reversal is
+`P_post - R = P - R >= 0`.
+
+**Either way, the pool entering the per-term FIFO distribution is `>= 0`.** The invariant above
+also guarantees every term's `effectiveCharge_t = chargedKobo_t - netAdjustedKobo_t >= 0` (reversing
+an ADJUSTMENT only increases its term's `effectiveCharge_t`, so this still holds post-reversal, for
+every term, not just the one touched). `computeFifoTermBreakdown`'s own loop applies
+`min(pool, effectiveCharge_t)` to each term in turn and subtracts it from `pool` — starting from a
+non-negative pool and only ever subtracting an amount between `0` and the current pool value keeps
+`pool` non-negative at every step, regardless of term order. So the FINAL `creditKobo` — the pool
+after all terms — is `>= 0` whenever the guard allowed the reversal, GIVEN the adjustment-cap
+invariant holds. QED.
+
+The precondition is the whole proof's load-bearing assumption, not a formality — see BACKLOG.md
+for what to re-check if it's ever threatened (a CHARGE reversal path, or any change to the
+adjustment cap's own logic).
+
+## 2026-12-15 — v0.10 step 3b: refunds, mutation-check findings, and a throttler-sharing bug in our own test
+Full build: `POST /fees/students/:id/refunds` and the reversal whitelist/guard extension
+(previous two entries). A few things worth recording from this round's PROVE:
+
+**Status code for "refund exceeds credit" — `400`, `409` not chosen (corrected rationale).**
+SPEC_V0.10.md §5 doesn't name one. This deviates from this project's own earlier default ("use
+`409` if the spec is silent") on purpose: the real reason is consistency with `createAdjustment`'s
+own existing "amount exceeds the cap" check, which is also `400`, not a property of the request
+itself. (An earlier version of this entry argued the choice from first principles — "nothing about
+the request conflicts with anything, the same request can succeed later" — but that framing proves
+too much: the same could be said of several things this codebase already treats as `409`, e.g. the
+dependent-refund guard a few paragraphs below, which also only reports a conflict with *current*
+state. The actual, load-bearing reason is narrower: match the sibling endpoint's existing choice,
+not a general rule for distinguishing `400` from `409`.)
+
+**Mutation-check: "two refunds, different keys, same student, sum exceeds credit."** Per the
+review's own note, no DB constraint backs this at all — there is no unique/check constraint that
+could ever reject "amount too large for current credit," since that's pure application logic.
+Removing the per-student lock makes the test genuinely racy, not deterministically failing: 5 of
+6 attempted runs passed, 1 failed with the exact predicted signature (both requests' credit
+checks read the same pre-commit credit value, both succeeded, producing a real overdraw —
+confirmed via timestamped `console.error` tracing before reverting). Same probabilistic pattern
+Step 3a's own cross-student idempotency finding already established — a narrow race window, real
+but not guaranteed to open on every run.
+
+**Mutation-check: the two headline "refund vs. reversal" races.** Disabling the dependent-refund
+guard entirely: the PAYMENT-vs-refund race failed on the very first attempt (deterministic-looking
+in practice, though not proven to be so); the ADJUSTMENT-vs-refund race failed 1 run in 5. Both
+failures showed the identical signature — both sides of the race succeeding together, the actual
+overdraw the guard exists to prevent. Re-verified the SAME way against the new property test
+(item 5) across 7 seeds: 5 caught the disabled guard, 2 did not happen to generate a sequence
+that exercised it — expected variance for a random walk, not evidence the test is weak (one of
+the 5 catches showed the mechanism directly: a payment reversed while two active refunds totaling
+622,952 kobo still depended on it). **Superseded 2026-12-16** — after the walk was rewritten to use
+real, API-created adjustments (see the next entry), the SAME disabled-guard mutation was re-run
+across 11 seeds (the default, `20261214`, plus `1`-`10`) and caught on **11 of 11**, not 7 (no
+missed seeds this round); with the guard restored, all 11 also passed cleanly, including the new
+`creditKobo >= 0` check. The 2/7 "missed" seeds in THIS original finding were real random-walk
+variance on the OLD, bug-affected walk, not reason to doubt the guard — but the 11/11 result is
+the one to cite going forward.
+
+**A real bug in our OWN test, found while writing the extended property test.** The random walk
+tracks `estimatedCredit` locally to decide safe refund amounts without reading the server's own
+state on every step. The first draft didn't adjust it after a successful payment-reversal,
+leaving the local estimate HIGHER than the server's real (now-reduced) credit — the opposite of
+conservative, and it produced an unexpected `400` on what should have been a valid refund. Fixed
+by tracking `{id, amountKobo}` pairs (not bare ids) so the estimate can be corrected by the exact
+reversed amount on every outcome, not just payment/refund creation. **Superseded 2026-12-16** —
+the entire local-`estimatedCredit`-tracking approach was removed in round 2's rewrite (see the next
+entry) in favor of reading `creditKobo` from the live ledger API on every refund step, which
+eliminates this whole class of bug by construction, not just this one instance of it.
+
+**A throttler-sharing bug in our OWN test, found right after.** `payments-property.e2e-spec.ts`'s
+two `it` blocks share one `createTestApp()` instance (one `beforeAll` for the whole file), and
+therefore share ONE in-memory `ThrottlerGuard` counter (CLAUDE.md §5: 100 requests/minute per
+user, enforced globally, not loosened for tests). The first test alone stays under that comfortably;
+adding the second test's own ~200+ requests under the SAME admin token pushed their COMBINED count
+over the limit, surfacing as an unrelated-looking `429 ThrottlerException` partway through a later
+iteration. Fixed by giving the second test its own login (`proprietor@sunrise.test`, a different
+`userId`, a different tracker key) rather than raising or bypassing the real limit.
+
+## 2026-12-15 — v0.10 step 3b fix round: a lazy-dispatch bug in our OWN test, found while building item 1(b)'s deterministic seam
+Building the new deterministic student-lock mutation check for `reverseEntry`
+(`reversals.e2e-spec.ts`'s `[deterministic] concurrency — refund vs. payment-reversal race`):
+the design fires the reversal first, polls (up to several seconds) for its NEW
+`testHookAfterReversalGuardCheck` seam to confirm it has actually been reached, and only THEN
+sends the concurrent refund — specifically to remove any ordering ambiguity between the two
+requests. The reversal's `supertest`/`superagent` call was stored in a variable
+(`reversalPromise`) for consumption later, inside a `Promise.all` further down, with nothing
+touching it in between.
+
+That's a real bug, not a timing issue: `superagent`'s `Request` (`request-base.js`) is lazy — it
+only actually dispatches on the FIRST `.then()`/`.catch()`/`await`, which memoizes
+`_fullfilledPromise` and calls `self.end()` exactly once. Every other concurrent-request test in
+this codebase constructs both `Test` objects directly inside a `Promise.all([...])` array literal,
+so `Promise.all` consumes (and so dispatches) both immediately, synchronously, as soon as it runs.
+This new test was the first to store ONE of the two in an intermediate variable and poll before
+ever consuming it — so the reversal request sat completely undispatched for the whole poll,
+timing out 100% of the time once the poll window was generous enough to rule out ordinary
+slowness as the explanation (it had briefly LOOKED like a timing problem: adding a debug
+`.then()` for logging happened to "fix" it by accident, by being the first call that actually
+triggered dispatch — removing the debug logging alone made the failure reproduce every time).
+
+Fixed by attaching an immediate, otherwise-no-op `.then((res) => res)` at construction, forcing
+dispatch right away; the later `Promise.all` reuses the same memoized promise, confirmed not a
+double-send by reading `request-base.js` directly. 5/5 clean runs after the fix, including under
+a fresh jest cache; 0/5 before it (not probabilistic — it failed every single time once debug
+logging was removed, for a reason unrelated to the lock or the guard being tested).
+
+## 2026-12-16 — v0.10 step 3b fix round 2: the property test's over-discounted state was unreachable through the API, not a guard bug
+`payments-property.e2e-spec.ts`'s extended walk (round 1 of this fix round) added a new
+`creditKobo >= 0` assertion and failed it on the default seed: a sequence where the guard
+correctly allows reversing a PAYMENT and (separately) an ADJUSTMENT, yet `creditKobo` ends up at
+`-171244`. Investigated rather than assumed: the walk's two per-iteration ADJUSTMENTs were seeded
+**directly via Prisma**, sized independently of the charge (up to 5,000_00 kobo each, against a
+mere 50_00 kobo charge — up to 200x it). Verified directly against the real `POST
+.../adjustments` endpoint, with the EXACT amounts from the failing run (415180 and 195510 against
+a 5000 charge, in both orders, and the smaller one alone): all three attempts `400`, citing
+`createAdjustment`'s own cap ("Amount exceeds the ... kobo still charged for this term after
+existing adjustments" — the same check `adjustments.e2e-spec.ts`'s "400s an amount over the
+remaining net charge for this term (the cap)" already covers). The over-discounted state was never
+reachable through the API; it was a test-seeding artifact. The guard's actual soundness condition,
+and its proof, are now written up in the entry above this one.
+
+**Fix: the walk, not the guard.** Adjustments are now created through the real `POST
+.../adjustments` endpoint, sized `100_00-2_100_00` kobo each (sum at most ~4,200_00) against a
+charge raised from `50_00` to `20_000_00` kobo — comfortably large enough that the sum of two such
+adjustments can never approach the cap, by construction rather than by lucky random ranges. The
+per-iteration seed payment, which must guarantee positive credit for the seed-refund step
+regardless of how much the (now-bounded) adjustments discounted the charge, is sized as
+`CHARGE_AMOUNT_KOBO + (500_00-5_500_00)` — the first term clears the charge outright even with
+zero discount applied, so the second term is always genuine, guaranteed-positive credit, not
+something that has to work out from two independently-random ranges lining up. No reversal
+combination is excluded from the walk.
+
+**Re-verification (item 2 step 5).** With the guard in place: all of seed `20261214` (the
+default) plus `1`-`10` passed cleanly on a full sequential sweep — `creditKobo >= 0` held in
+every iteration of every seed. With the guard disabled (same mutation as the entry above this
+one): all 11 of the same seeds failed. (Two transient, non-reproducible failures were observed
+and excluded from these counts: one was the pre-existing, already-documented OS-suspension "v0.9.1
+hang class" — BACKLOG.md, 2026-12-14 — confirmed via `pg_stat_activity` showing zero DB connections
+from the stuck process before killing it; the other was a single 201ms flake in the file's
+FIRST, unmodified test, on a seed this round never touched, which passed cleanly on every retry.
+Neither recurred across the two full 11-seed sweeps run for this report.)
+
+**A cleanup-ordering bug in our OWN test, found while adding the real backing charge.** The new
+nested `describe`'s `afterAll` deleted the scratch `feeScheduleItem` before the file-level
+`afterAll` had deleted the CHARGE rows referencing it (Jest tears down inner `describe`s before
+outer ones) — a foreign-key violation (`ledger_entries_schedule_item_id_fkey`) on every run. Fixed
+by calling `deleteLedgerEntriesForStudents` in the nested `afterAll` too, before the schedule
+item's own delete; the file-level `afterAll`'s later call to the same function is then a no-op.
+
+## 2026-12-16/17 — four full-suite failures, two root causes, neither a regression
+
+Final CLAUDE.md §7 item 10 verification for this round surfaced four real full-suite failures
+across two evenings. Initial review (correctly) rejected "transient, unrelated, move on" as
+insufficient — rigor demanded root causes, not a shrug. Both final causes are now fully
+explained with objective evidence, and neither touches this round's diff.
+
+**Cause 1 — critical-battery-forced hibernate (one run: 5 failed suites / 47 failed tests,
+admission-number collisions).** `audit-logs.e2e-spec.ts`, `student-guardians-lock-timeout.e2e-
+spec.ts`, `guardians.e2e-spec.ts` (plus two suites lost to an earlier `tail -150` truncation of
+the captured output — a mistake in how the run was first captured, corrected for later runs) all
+hit `POST /api/v1/students` 409s ("admission number already exists") cascading into a
+`guardianId` undefined crash. Checked directly against the code and the actual leftover rows in
+the test DB, and ruled out: `generateAdmissionNumber`'s `ORDER BY admission_number DESC`
+(`students.service.ts:337-345`) has no ordering ambiguity to mishandle, because every admission
+number this suite's fixtures produce is already exactly 4 digits (`admissionCounter` bases like
+8100/8300/9100/9400/9800/9900 across `charges-generation`/`adjustments`/`payments`/`reversals`/
+`payments-property`/`refunds.e2e-spec.ts`), so lexicographic and numeric ordering always agree;
+the specific leftover rows found (`SUN/2026/9001`-`9005`) are legitimate seed data
+(`prisma/seed.ts:463-470`, the Balogun/Nwokolo/Adeyanju children), not test residue.
+
+The real cause: `pmset -g log` shows the machine ran on battery down to 1% and macOS forced
+`Entering Sleep state due to 'Low Power Sleep'` at 12:21:46 (+0100), not waking until
+`Wake from Hibernate` at 21:08:18 — **8h46m**, matching this run's own reported `Time:
+31764.064s` (8.82h) almost exactly. No `caffeinate` flag prevents a critical-battery-forced
+hibernate — `-s` (`PreventSystemSleep`) only takes hold on AC power in the first place, which the
+machine wasn't on. The admission-number collision is a downstream artifact of an in-flight
+request/transaction resuming after an 8.8-hour hibernate (connection pool and advisory lock state
+are not designed to survive that), not a bug in the generator itself — `guardians.e2e-spec.ts`
+passed 17/17 in isolation immediately after, with no code changes. **Closed**: admission-number
+generation needs no further investigation.
+
+**Cause 2 — Postgres's own periodic checkpoint stalling under host/Docker-VM memory pressure
+(three runs, same shape).** `timetable-slots.e2e-spec.ts` failed all 10 of its remaining tests,
+each independently throwing `Exceeded timeout of 30000 ms for a test` (ten separate 30s timeouts,
+301.386s total), then printed Jest's "did not exit one second after the test run has completed"
+warning and sat idle before being SIGTERM'd. `exams-publish.e2e-spec.ts` later repeated the exact
+same shape (8/8 independent 30s timeouts, 241.845s, then the same non-exit). Both were verified
+via `ps -o pid,ppid,%cpu,etime,comm` before any signal, and `pg_stat_activity` showed zero
+connections both immediately before and after, every time. Both files passed clean and fast
+alone immediately after (`timetable-slots` 19/19 in ~2s; `exams-publish` likewise).
+
+Not sleep: `pmset -g log` shows zero sleep/wake/clamshell events anywhere in either run's window,
+and `caffeinate -dims -s` held `PreventSystemSleep`/`PreventUserIdleSystemSleep`/
+`PreventUserIdleDisplaySleep` continuously throughout (confirmed via the same log's `Assertions`
+entries for the `caffeinate` PID). A live `sample` of the still-running process, taken before any
+action, showed every thread genuinely idle (`uv__io_poll` → `kevent` on the main thread;
+`uv_cond_wait`/`semaphore_wait_trap`/`_dispatch_sema4_wait` on worker threads, including Prisma's
+own `tokio-runtime-worker` query-engine threads) — not deadlocked, not spinning, just waiting for
+an event that wasn't arriving promptly.
+
+Initially diagnosed only as severe machine-wide memory pressure: `sysctl vm.swapusage` read
+9116.5/10240 MB (89% of a 10 GB swap file in use), with `memory_pressure` showing ~778 MB of free
+RAM on a 16 GB machine; `ps -eo %cpu,comm -r` showed `WindowServer` alone at 40.8% CPU, plus VS
+Code, a Virtualization.framework process (Docker's VM), Chrome, and WhatsApp all contending. Disk
+space was not a factor (51 GB free, comfortably over the 30 GB floor).
+
+Later made **mechanistic**, not just correlational: `docker logs scholametric-postgres-1` shows a
+periodic checkpoint (`checkpoint_timeout`, every ~5 min) stalling for ~190 seconds — writing only
+~11% of `shared_buffers`, normally sub-second — during two precisely timed incidents
+(`21:36:53→21:40:05`, 192.452s; `22:26:43→22:29:53`, 189.673s), with real `canceling statement
+due to lock timeout` errors landing inside the second window (`22:28:11`-`22:28:16`). `docker
+stats` showed every container (postgres, redis, api, web) nowhere near its own memory limit
+(postgres at 1.38% of a 7.748 GiB Docker-VM limit that alone reserves nearly half the host's 16 GB
+`hw.memsize`) — the contention is host-vs-Docker-VM I/O/paging, not anything inside a container.
+This explains why it's a different file every time (pure timing coincidence with the ~5-minute
+checkpoint clock, not file-specific) and why every implicated file passes clean and fast alone (a
+short isolated run rarely overlaps a 5-minute cycle).
+
+A further full run with `--detectOpenHandles` passed 66/66 suites / 930/930 tests clean in 171.7s
+with zero open-handle warnings — ruling out a genuine leaked resource, in this round's new tests
+or anywhere else. Both new seam hooks in this round (`testHookAfterIdempotencyPrecheck` in
+`refunds.e2e-spec.ts`, `testHookAfterReversalGuardCheck` in `reversals.e2e-spec.ts`) were
+independently re-verified by reading the code: both are hard-bounded (1s), both restore the
+original hook in a `finally`, and all three touched files (`refunds`/`reversals`/`payments-
+property.e2e-spec.ts`) call `app.close()` in a `finally` in their own `afterAll`. All three passed
+clean in every run across all four incidents.
+
+A fourth run's single spurious 401 in `grades-publish.e2e-spec.ts` is the separate, already-
+tracked 2026-12-12 unexplained-401-under-load class (BACKLOG.md), not a timeout cascade —
+unrelated to either cause above.
+
+**Action taken**: CLAUDE.md §7 item 12 extended with a swap-usage gate (`sysctl vm.swapusage`
+used < 50%; if not, stop and tell the user to restart the Mac rather than wait it out) — the
+existing AC-power check already covers cause 1 (a critical-battery hibernate is unstoppable by
+any `caffeinate` flag); the new gate targets cause 2. **Still not fully resolved as a recurrence
+risk**: next step (deferred, not yet run) is two clean full runs under good conditions (AC power,
+swap <50%, only VS Code + Docker open), then one `--detectOpenHandles` run, and if it still
+stalls under those conditions, the same suite on `main` (`0b19c42`) under identical conditions to
+establish a baseline before suspecting this round's code.
+
+**Unrelated, unexplained.** During this round's earlier 11-seed re-verification sweep for the
+dependent-refund guard (not a full-suite run — see the 2026-12-16 entry above), one single
+201ms-duration failure occurred in `payments-property.e2e-spec.ts`'s first, unmodified test, on
+seed 7's first attempt; it passed clean on immediate retry and has not recurred since. Left here
+unexplained rather than guessed at — not reproduced, not investigated further, out of this
+round's scope.

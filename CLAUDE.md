@@ -205,6 +205,25 @@ A task is done only when ALL of the following are true:
     (FORCE)` on one run can collide with a still-connected session from
     the other. Always wait for one invocation to fully exit before
     starting another, even when just running a single file.
+12. Before any full backend e2e suite run, check: `pmset -g batt` (must
+    report `AC Power`, charge > 50%), `sysctl vm.swapusage` (used must be
+    < 50% of total — if not, STOP and tell the user to restart the Mac,
+    don't just wait it out), `memory_pressure` (must not report critical),
+    and free disk (`df -H /`, must be >= 30 GB). If any check fails, stop
+    and report it instead of running — a loaded local machine can stretch
+    a ~165s full run into many minutes (Postgres's own periodic checkpoint
+    can stall for 3+ minutes under host memory/swap pressure, even with
+    containers nowhere near their own memory limit — the contention is at
+    the host/Docker-VM level), or into hours if the battery is critical
+    enough to force an unstoppable hibernate (no `caffeinate` flag
+    prevents that). See `docs/DECISIONS.md`, 2026-12-16, for the incidents
+    that prompted this.
+13. When inspecting a suspected-stuck or hung process (e2e investigation,
+    not routine use), use `ps -o pid,ppid,%cpu,etime,comm` only — never a
+    form that prints full command lines or process environments, which
+    can include secrets (DB URLs, tokens). Verify the target process's
+    identity this way before sending any signal; use `SIGTERM` only,
+    never `SIGKILL`, and only after explicit per-instance confirmation.
 
 CI runs on GitHub Actions for every push.
 
