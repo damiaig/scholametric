@@ -8,11 +8,11 @@
   non-simple response headers from cross-origin JS by default otherwise. Not needed today: the
   web app is served same-origin.
 
-- v0.10 step 3b (plan review, open question 6): `createPayment` and `createRefund` now each
-  hand-roll the identical "student lock → idempotency pre-check → receipt-counter lock → insert"
-  sequence independently, not a shared helper — two instances of the same shape was judged not
-  enough to justify the abstraction yet. Revisit extracting a shared locked-money-movement helper
-  if/when a THIRD such method (payment, refund, and one more) is ever added.
+- v0.10 step 3b (plan review, open question 6) — **CLOSED, v0.10 step 3c**: `createPayment` and
+  `createRefund`'s hand-rolled "student lock → idempotency pre-check → receipt-counter lock →
+  insert" sequence has a third caller now (`confirmPaymentNotice`), the trigger condition this
+  note itself set. Extracted into a shared helper (its own commit, no behavior change) before any
+  step 3c feature work began — see `docs/DECISIONS.md`, step 3c.
 
 - v0.10 step 3b fix round 2 (2026-12-16): the dependent-refund guard's soundness (DECISIONS.md,
   2026-12-16) depends on every active adjustment staying `<= ` its term's charge, and that
@@ -60,12 +60,12 @@
     already-tracked 2026-12-12 unexplained-401-under-load class — unrelated to either cause
     above.
   - **Fix applied**: CLAUDE.md §7 item 12 extended with a swap-usage gate (<50%, else stop and
-    tell the user to restart the Mac). **Still not fully resolved as a recurrence risk** — next
-    step (deferred, not yet run) is two clean full runs under good conditions (AC power, swap
-    <50%, only VS Code + Docker open), then one `--detectOpenHandles` run, and if it still
-    stalls under those conditions, the same suite on `main` (`0b19c42`) under identical
-    conditions to establish a baseline before suspecting this round's code. No `--forceExit`
-    anywhere — would hide a real leak if one exists.
+    tell the user to restart the Mac). **Resolved by observation, not by the originally-planned
+    local runs**: PR #3's CI run (the full-suite proof going forward, per standing instruction)
+    came back green on the first try. The deferred "two clean local full runs, then
+    `--detectOpenHandles`, then a `main`-baseline comparison if it still stalls" plan is
+    cancelled — local full-suite runs are no longer how this gets proved; CI is. No `--forceExit`
+    was ever added anywhere.
   - Unrelated, unexplained: during this round's earlier 11-seed re-verification sweep (not a
     full-suite run), a single 201ms-duration failure occurred in `payments-property.e2e-
     spec.ts`'s first, unmodified test, on seed 7's first attempt — passed clean on immediate
