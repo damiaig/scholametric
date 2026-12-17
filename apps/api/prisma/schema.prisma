@@ -162,6 +162,7 @@ model School {
   feeScheduleItems          FeeScheduleItem[]
   ledgerEntries             LedgerEntry[]
   receiptCounter            ReceiptCounter?
+  paymentNotices            PaymentNotice[]
 
   @@map("schools")
 }
@@ -223,6 +224,8 @@ model User {
   homeworkAuthored                 Homework[]                 @relation("HomeworkTeacher")
   lessonsAuthored                  Lesson[]                   @relation("LessonTeacher")
   ledgerEntriesRecorded            LedgerEntry[]              @relation("LedgerEntryRecordedBy")
+  paymentNoticesSent               PaymentNotice[]            @relation("PaymentNoticeSentBy")
+  paymentNoticesDecided            PaymentNotice[]            @relation("PaymentNoticeDecidedBy")
 
   @@unique([schoolId, email])
   @@unique([schoolId, username])
@@ -437,6 +440,7 @@ model Student {
   homeworkCompletions    HomeworkCompletion[]
   homeworkSubmissions    HomeworkSubmission[]
   ledgerEntries          LedgerEntry[]
+  paymentNotices         PaymentNotice[]
 
   @@unique([schoolId, admissionNumber])
   @@index([schoolId])
@@ -1590,6 +1594,11 @@ model LedgerEntry {
   // not a currently-reachable one — same reasoning as term/scheduleItem.
   reversesEntry   LedgerEntry?     @relation("LedgerEntryReversal", fields: [reversesEntryId], references: [id], onDelete: Restrict)
   reversedByEntry LedgerEntry?     @relation("LedgerEntryReversal")
+  // v0.10 step 3c — set when this PAYMENT entry was created by
+  // confirmPaymentNotice, not a plain createPayment call. Nullable: most
+  // payments have no notice behind them at all (cash at the desk, or a
+  // transfer the parent never reported — SPEC_V0.10.md §2).
+  paymentNotice   PaymentNotice?
 
   // The idempotency partial unique index (school_id, student_id, term_id,
   // schedule_item_id WHERE type = 'CHARGE'), the two append-only
@@ -1623,4 +1632,88 @@ model ReceiptCounter {
   school School @relation(fields: [schoolId], references: [id], onDelete: Restrict)
 
   @@map("receipt_counters")
+}
+
+// v0.10 step 3c (SPEC_V0.10.md §4) — a parent's unverified claim ("I have
+// paid"), reconciled by staff against the bank statement. NOT append-only
+// like LedgerEntry: a row is written once as PENDING, then updated exactly
+// once (PENDING -> CONFIRMED or PENDING -> REJECTED, never back) — a
+// different shape on purpose, backed by its own guard trigger (raw SQL,
+// this model's migration) rejecting any UPDATE where the row being
+// updated is already non-PENDING, on top of the application-level atomic
+// conditional UPDATE every write path already uses. See
+// FeesService.confirmPaymentNotice/rejectPaymentNotice and
+// docs/DECISIONS.md, step 3c, for the full concurrency argument (which of
+// this is a DB guarantee vs. the student advisory lock's).
+enum PaymentNoticeStatus {
+  PENDING
+  CONFIRMED
+  REJECTED
+}
+
+model PaymentNotice {
+  id              String              @id @default(uuid(7)) @db.Uuid
+  schoolId        String              @map("school_id") @db.Uuid
+  studentId       String              @map("student_id") @db.Uuid
+  sentByUserId    String              @map("sent_by_user_id") @db.Uuid
+  // Positive, as claimed by the parent — validated at the DTO layer and
+  // backed by a raw CHECK (amount_kobo > 0), same precedent as
+  // LedgerEntry.amountKobo. The CONFIRMED payment's own amount (the bank
+  // statement figure, which may differ) lives on the ledger_entries row
+  // this points to, never here — both numbers stay on record, per
+  // SPEC_V0.10.md §4.
+  amountKobo      Int                 @map("amount_kobo")
+  // School-local date (schoolToday(), Africa/Lagos) — same reasoning as
+  // LedgerEntry.entryDate. Validated not in the future at the DTO/service
+  // layer (plan item 6). The confirmed payment's own entryDate is set to
+  // THIS value, not schoolToday() at confirm time.
+  transferDate    DateTime            @map("transfer_date") @db.Date
+  // Non-blank after trimming (raw CHECK), same precedent as every other
+  // required free-text column in this module (reference/reason on
+  // LedgerEntry).
+  bankReference   String              @map("bank_reference")
+  status          PaymentNoticeStatus @default(PENDING)
+  // Set together, exactly once, by whichever of confirm/reject wins the
+  // race on this row (raw CHECK ties these three — plus ledgerEntryId/
+  // reason below — to status; the guard trigger backs the "never again"
+  // half separately). onDelete: Restrict, explicit, same reasoning as
+  // every optional-FK-on-an-append-ish-table precedent in this module —
+  // Prisma's default (SetNull) would otherwise erase who decided a
+  // notice on a user delete, which no code path does today anyway.
+  decidedByUserId String?             @map("decided_by_user_id") @db.Uuid
+  decidedAt       DateTime?           @map("decided_at")
+  // REJECTED only (raw CHECK requires it there, non-blank after
+  // trimming); never set on PENDING or CONFIRMED.
+  reason          String?
+  // CONFIRMED only (raw CHECK requires it there); @unique so a payment
+  // traces back to at most one notice. Set in the SAME final UPDATE that
+  // sets status = CONFIRMED (plan item 1) — never a separate write.
+  ledgerEntryId   String?             @unique @map("ledger_entry_id") @db.Uuid
+  // The PARENT's own idempotency key, deduping a double-submitted notice
+  // creation (double-click, retried network request) — a completely
+  // separate column/index from ledger_entries' own idempotency_key
+  // (confirmPaymentNotice's REQUIRED key, plan item 2), which dedupes the
+  // PAYMENT this notice turns into, not the notice itself.
+  idempotencyKey  String?             @map("idempotency_key")
+  createdAt       DateTime            @default(now()) @map("created_at")
+  updatedAt       DateTime            @updatedAt @map("updated_at")
+
+  school      School       @relation(fields: [schoolId], references: [id])
+  student     Student      @relation(fields: [studentId], references: [id])
+  sentBy      User         @relation("PaymentNoticeSentBy", fields: [sentByUserId], references: [id])
+  decidedBy   User?        @relation("PaymentNoticeDecidedBy", fields: [decidedByUserId], references: [id], onDelete: Restrict)
+  ledgerEntry LedgerEntry? @relation(fields: [ledgerEntryId], references: [id], onDelete: Restrict)
+
+  // Raw SQL in this model's migration (--create-only, reviewed, per
+  // CLAUDE.md §5): the status-shape CHECK (amount_kobo > 0; non-blank
+  // bank_reference always; PENDING requires decided_by_user_id/
+  // decided_at/ledger_entry_id/reason all NULL; CONFIRMED requires the
+  // first three NOT NULL and reason NULL; REJECTED requires the first
+  // two NOT NULL, ledger_entry_id NULL, and a non-blank reason), the
+  // partial unique index (school_id, idempotency_key) WHERE
+  // idempotency_key IS NOT NULL, and the guard trigger rejecting any
+  // UPDATE where OLD.status <> 'PENDING'.
+  @@index([schoolId, studentId])
+  @@index([schoolId, status])
+  @@map("payment_notices")
 }
