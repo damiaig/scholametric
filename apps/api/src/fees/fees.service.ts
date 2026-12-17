@@ -1,5 +1,5 @@
 import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
-import { LedgerEntryType, Prisma } from "@prisma/client";
+import { LedgerEntryType, Prisma, type PaymentMethod } from "@prisma/client";
 import { schoolToday } from "@scholametric/shared";
 import { PrismaService } from "../prisma/prisma.service";
 import { TenantContext } from "../common/tenant/tenant-context";
@@ -573,53 +573,15 @@ export class FeesService {
     }
 
     try {
-      const result = await runLockedTransaction(this.prisma, async (tx) => {
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${studentLockKey(schoolId, studentId)}))`;
-
-        const existing = await tx.ledgerEntry.findFirst({ where: { schoolId, idempotencyKey: dto.idempotencyKey } });
-        if (existing) {
-          return { kind: "existing" as const, entry: existing };
-        }
-
-        // Review item 3(b) — TEST SEAM, no-op in production. A real race
-        // between this pre-check and the insert below only happens under
-        // genuine concurrency (see payments.e2e-spec.ts's own
-        // Promise.all-based test), which is timing-dependent, not
-        // deterministic. This hook lets a test insert a conflicting row
-        // deterministically at exactly this point, forcing the P2002
-        // recovery branch below every single time, to assert its
-        // replay/409 behavior without relying on a race window.
-        await FeesService.testHookAfterIdempotencyPrecheck();
-
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${receiptCounterLockKey(schoolId)}))`;
-
-        // updated_at has no DB-level default (Prisma's @updatedAt is a
-        // client-side behavior on generated create/update calls, not a
-        // column default) — a raw INSERT must set it explicitly, on the
-        // insert branch too, not only the ON CONFLICT UPDATE branch.
-        const [{ last_number: receiptNumber }] = await tx.$queryRaw<{ last_number: number }[]>`
-          INSERT INTO receipt_counters (school_id, last_number, last_refund_number, updated_at)
-          VALUES (${schoolId}::uuid, 1, 0, now())
-          ON CONFLICT (school_id) DO UPDATE SET last_number = receipt_counters.last_number + 1, updated_at = now()
-          RETURNING last_number
-        `;
-
-        const entry = await tx.ledgerEntry.create({
-          data: {
-            schoolId,
-            studentId,
-            type: LedgerEntryType.PAYMENT,
-            amountKobo: dto.amountKobo,
-            method: dto.method,
-            reference: dto.reference ?? null,
-            receiptNumber,
-            entryDate: new Date(`${entryDate}T00:00:00Z`),
-            recordedByUserId: currentUser.userId,
-            idempotencyKey: dto.idempotencyKey,
-          },
-        });
-        return { kind: "created" as const, entry };
-      });
+      const result = await runLockedTransaction(this.prisma, (tx) =>
+        this.createLockedPaymentEntry(
+          tx,
+          schoolId,
+          studentId,
+          { amountKobo: dto.amountKobo, method: dto.method, reference: dto.reference ?? null, idempotencyKey: dto.idempotencyKey, entryDate },
+          currentUser,
+        ),
+      );
 
       if (result.kind === "existing") {
         return this.resolvePaymentReplay(result.entry, studentId, dto, entryDate);
@@ -634,6 +596,74 @@ export class FeesService {
       }
       throw error;
     }
+  }
+
+  // v0.10 step 3c (plan item 5) — the "inside-tx core" extracted out of
+  // createPayment, no behavior change: same statements, same order,
+  // same seam hook. Takes an ALREADY-OPEN transaction client (never
+  // opens its own) so a caller can compose it with locks/checks of its
+  // OWN taken earlier in the SAME transaction — confirmPaymentNotice is
+  // the reason this exists at all: it needs this exact machinery, but
+  // only AFTER its own notice-row lock, inside one outer transaction,
+  // not a second nested one. createPayment's own wrapper above is the
+  // "outer wrapper with P2002 recovery" half of the split — it still
+  // owns opening runLockedTransaction and the P2002 catch/replay dance;
+  // this method owns only what happens once a transaction already
+  // exists. This is the THIRD caller of this exact lock/idempotency
+  // shape BACKLOG.md's step 3b note predicted would justify extracting
+  // it — see that note (now closed) and docs/DECISIONS.md, step 3c.
+  private async createLockedPaymentEntry(
+    tx: Prisma.TransactionClient,
+    schoolId: string,
+    studentId: string,
+    params: { amountKobo: number; method: PaymentMethod; reference: string | null; idempotencyKey: string; entryDate: string },
+    currentUser: AuthenticatedUser,
+  ): Promise<{ kind: "existing" | "created"; entry: LedgerEntryRow }> {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${studentLockKey(schoolId, studentId)}))`;
+
+    const existing = await tx.ledgerEntry.findFirst({ where: { schoolId, idempotencyKey: params.idempotencyKey } });
+    if (existing) {
+      return { kind: "existing" as const, entry: existing };
+    }
+
+    // Review item 3(b) — TEST SEAM, no-op in production. A real race
+    // between this pre-check and the insert below only happens under
+    // genuine concurrency (see payments.e2e-spec.ts's own
+    // Promise.all-based test), which is timing-dependent, not
+    // deterministic. This hook lets a test insert a conflicting row
+    // deterministically at exactly this point, forcing the P2002
+    // recovery branch below every single time, to assert its
+    // replay/409 behavior without relying on a race window.
+    await FeesService.testHookAfterIdempotencyPrecheck();
+
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${receiptCounterLockKey(schoolId)}))`;
+
+    // updated_at has no DB-level default (Prisma's @updatedAt is a
+    // client-side behavior on generated create/update calls, not a
+    // column default) — a raw INSERT must set it explicitly, on the
+    // insert branch too, not only the ON CONFLICT UPDATE branch.
+    const [{ last_number: receiptNumber }] = await tx.$queryRaw<{ last_number: number }[]>`
+      INSERT INTO receipt_counters (school_id, last_number, last_refund_number, updated_at)
+      VALUES (${schoolId}::uuid, 1, 0, now())
+      ON CONFLICT (school_id) DO UPDATE SET last_number = receipt_counters.last_number + 1, updated_at = now()
+      RETURNING last_number
+    `;
+
+    const entry = await tx.ledgerEntry.create({
+      data: {
+        schoolId,
+        studentId,
+        type: LedgerEntryType.PAYMENT,
+        amountKobo: params.amountKobo,
+        method: params.method,
+        reference: params.reference,
+        receiptNumber,
+        entryDate: new Date(`${params.entryDate}T00:00:00Z`),
+        recordedByUserId: currentUser.userId,
+        idempotencyKey: params.idempotencyKey,
+      },
+    });
+    return { kind: "created" as const, entry };
   }
 
   // Shared by both the in-lock pre-check path and the P2002-backstop
