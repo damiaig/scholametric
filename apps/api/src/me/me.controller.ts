@@ -10,6 +10,8 @@ import { GetTimetableRangeDto } from "../calendar/dto/get-timetable-range.dto";
 import { MarkHomeworkDoneDto } from "../homework/dto/mark-homework-done.dto";
 import { RequestUploadUrlDto } from "../homework/dto/request-upload-url.dto";
 import { CommitFileDto } from "../homework/dto/commit-file.dto";
+import { CreatePaymentNoticeDto } from "../fees/dto/create-payment-notice.dto";
+import { PaginationQueryDto } from "../common/pagination/pagination-query.dto";
 import { MeService } from "./me.service";
 
 // No @Roles() at the class level — every authenticated role may ask
@@ -269,5 +271,28 @@ export class MeController {
     @Param("attachmentId", ParseUUIDPipe) attachmentId: string,
   ) {
     return this.meService.getChildHomeworkAttachmentDownloadUrl(user.userId, childId, id, attachmentId);
+  }
+
+  // v0.10 step 3c (SPEC_V0.10.md §4/§5/§6) — "I have paid," for the
+  // caller's own child only (assertChildBelongsToCaller, inside
+  // MeService.createChildPaymentNotice, runs before anything else).
+  @Roles(UserRole.PARENT)
+  @Post("children/:childId/fees/payment-notices")
+  createChildPaymentNotice(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param("childId", ParseUUIDPipe) childId: string,
+    @Body() dto: CreatePaymentNoticeDto,
+  ) {
+    return this.meService.createChildPaymentNotice(user, childId, dto);
+  }
+
+  @Roles(UserRole.PARENT)
+  @Get("children/:childId/fees/payment-notices")
+  childPaymentNotices(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param("childId", ParseUUIDPipe) childId: string,
+    @Query() query: PaginationQueryDto,
+  ) {
+    return this.meService.listChildPaymentNotices(user.userId, childId, query);
   }
 }

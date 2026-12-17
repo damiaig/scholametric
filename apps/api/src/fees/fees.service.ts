@@ -1,5 +1,5 @@
 import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
-import { LedgerEntryType, Prisma, type PaymentMethod } from "@prisma/client";
+import { LedgerEntryType, PaymentMethod, PaymentNoticeStatus, Prisma } from "@prisma/client";
 import { schoolToday } from "@scholametric/shared";
 import { PrismaService } from "../prisma/prisma.service";
 import { TenantContext } from "../common/tenant/tenant-context";
@@ -18,6 +18,8 @@ import type {
   GenerateChargesReport,
   LedgerBalance,
   LedgerEntryRecord,
+  PaymentNoticeRecord,
+  PaymentNoticeStaffRecord,
 } from "@scholametric/shared";
 import { computeBalance, computeFifoTermBreakdown, wouldReversalOverdrawRefunds, type LedgerAggregateRow } from "./ledger-math";
 import { CreateFeeScheduleDto } from "./dto/create-fee-schedule.dto";
@@ -30,6 +32,10 @@ import { CreateAdjustmentDto } from "./dto/create-adjustment.dto";
 import { CreatePaymentDto } from "./dto/create-payment.dto";
 import { CreateRefundDto } from "./dto/create-refund.dto";
 import { ReverseEntryDto } from "./dto/reverse-entry.dto";
+import { CreatePaymentNoticeDto } from "./dto/create-payment-notice.dto";
+import { ConfirmPaymentNoticeDto } from "./dto/confirm-payment-notice.dto";
+import { RejectPaymentNoticeDto } from "./dto/reject-payment-notice.dto";
+import { ListPaymentNoticesQueryDto } from "./dto/list-payment-notices-query.dto";
 
 const scheduleInclude = {
   items: { orderBy: { position: "asc" } },
@@ -37,6 +43,42 @@ const scheduleInclude = {
 
 type ScheduleRow = Prisma.FeeScheduleGetPayload<{ include: typeof scheduleInclude }>;
 type LedgerEntryRow = Prisma.LedgerEntryGetPayload<Record<string, never>>;
+
+// v0.10 step 3c — a parent never has to cross a second join to see their
+// own notice's eventual receipt number; staff additionally see who sent
+// it and who decided it, plus the student identification a decision
+// queue needs (name/admission number/class), per SPEC_V0.10.md §5's
+// "parent view hides the decider" rule.
+const noticeParentInclude = {
+  ledgerEntry: { select: { receiptNumber: true } },
+} satisfies Prisma.PaymentNoticeInclude;
+const noticeStaffInclude = {
+  ledgerEntry: { select: { receiptNumber: true } },
+  student: {
+    include: {
+      enrollments: { where: { session: { isCurrent: true } }, include: { classArm: { include: { classLevel: true } } }, take: 1 },
+    },
+  },
+} satisfies Prisma.PaymentNoticeInclude;
+type PaymentNoticeParentRow = Prisma.PaymentNoticeGetPayload<{ include: typeof noticeParentInclude }>;
+type PaymentNoticeStaffRow = Prisma.PaymentNoticeGetPayload<{ include: typeof noticeStaffInclude }>;
+
+// Review precedent: FOR UPDATE has no Prisma Client query-builder
+// equivalent (same reason generateChargesForOneStudent's own
+// FOR KEY SHARE read is raw SQL) — this raw row is read ONLY to decide
+// what to do under the lock; the eventual response is always built from
+// a second, ORM-shaped re-read (toStaffRecord/toParentRecord below),
+// never from this one.
+interface PaymentNoticeLockRow {
+  id: string;
+  studentId: string;
+  bankReference: string;
+  status: PaymentNoticeStatus;
+  transferDate: Date;
+  idempotencyKey: string | null;
+}
+
+const MAX_PENDING_PAYMENT_NOTICES_PER_STUDENT = 10;
 
 type GenerationBucket = "created" | "alreadyComplete" | "scheduleChanged" | "unmatched" | "skippedInactive" | "failed";
 
@@ -73,6 +115,17 @@ export class FeesService {
   // is request-scoped). Called from reverseEntry, after the dependent-refund
   // guard, before the REVERSAL insert. See reverseEntry's own call site.
   static testHookAfterReversalGuardCheck: () => Promise<void> = async () => {};
+
+  // v0.10 step 3c — TEST SEAM, no-op in production. Same reasoning as the
+  // two hooks above. Called from confirmPaymentNotice, once the notice's
+  // row lock (SELECT ... FOR UPDATE) is held AND its status has been
+  // read as PENDING, before the duplicate-transfer check or the payment
+  // itself is created. Lets a test pause a confirm mid-transaction,
+  // WHILE it still holds the row lock, to prove a concurrent reject (a
+  // plain conditional UPDATE) or a second concurrent confirm (its own
+  // SELECT ... FOR UPDATE) genuinely blocks on it rather than racing
+  // past. See confirmPaymentNotice's own call site.
+  static testHookAfterNoticeLockAcquired: () => Promise<void> = async () => {};
 
   // GET /fees/students (SPEC_V0.10.md §5) — the Bursar's own, narrower
   // lookup. Deliberately NOT a call into StudentsService: the Bursar must
@@ -901,6 +954,274 @@ export class FeesService {
     });
   }
 
+  // v0.10 step 3c (SPEC_V0.10.md §4/§5/§6) — studentId is already
+  // validated against the caller's own family by MeService.
+  // assertChildBelongsToCaller BEFORE this ever runs (same contract as
+  // every other getChild*/getMy* delegation in me.service.ts) — no
+  // existence/tenant check repeated here. The student advisory lock is
+  // taken for the PENDING-count read-then-insert pair below: without it,
+  // two concurrent sends for the same child could both read count=9 and
+  // both insert, landing at 11. No receipt-counter lock — a notice never
+  // touches receipt numbering.
+  async createPaymentNotice(studentId: string, dto: CreatePaymentNoticeDto, currentUser: AuthenticatedUser): Promise<PaymentNoticeRecord> {
+    const schoolId = this.tenantContext.schoolId;
+
+    if (dto.transferDate > schoolToday()) {
+      throw new BadRequestException("transferDate cannot be in the future.");
+    }
+
+    const created = await runLockedTransaction(this.prisma, async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${studentLockKey(schoolId, studentId)}))`;
+
+      const pendingCount = await tx.paymentNotice.count({
+        where: { schoolId, studentId, status: PaymentNoticeStatus.PENDING },
+      });
+      if (pendingCount >= MAX_PENDING_PAYMENT_NOTICES_PER_STUDENT) {
+        throw new ConflictException(
+          `This student already has ${MAX_PENDING_PAYMENT_NOTICES_PER_STUDENT} payment notices awaiting a decision. Wait for one to be confirmed or rejected before sending another.`,
+        );
+      }
+
+      return tx.paymentNotice.create({
+        data: {
+          schoolId,
+          studentId,
+          sentByUserId: currentUser.userId,
+          amountKobo: dto.amountKobo,
+          transferDate: new Date(`${dto.transferDate}T00:00:00Z`),
+          bankReference: dto.bankReference,
+        },
+        include: noticeParentInclude,
+      });
+    });
+
+    return toParentRecord(created);
+  }
+
+  // v0.10 step 3c — studentId already validated by MeService (same
+  // contract as createPaymentNotice above). Newest-first: a parent wants
+  // to see their most recent claim first, unlike staff's queue below
+  // (oldest-first, a work queue).
+  async listPaymentNoticesForStudent(studentId: string, query: PaginationQueryDto): Promise<Paginated<PaymentNoticeRecord>> {
+    const schoolId = this.tenantContext.schoolId;
+    const where: Prisma.PaymentNoticeWhereInput = { schoolId, studentId };
+
+    const [rows, total] = await this.prisma.$transaction([
+      this.prisma.paymentNotice.findMany({
+        where,
+        orderBy: [{ createdAt: "desc" }, { id: "asc" }],
+        skip: (query.page - 1) * query.pageSize,
+        take: query.pageSize,
+        include: noticeParentInclude,
+      }),
+      this.prisma.paymentNotice.count({ where }),
+    ]);
+
+    return paginate(rows.map(toParentRecord), total, query.page, query.pageSize);
+  }
+
+  // v0.10 step 3c (SPEC_V0.10.md §6) — the Bursar/Admin/Proprietor
+  // decision queue, oldest-first: the longest-waiting claim should be the
+  // first one a reviewer sees.
+  async listPaymentNotices(query: ListPaymentNoticesQueryDto): Promise<Paginated<PaymentNoticeStaffRecord>> {
+    const schoolId = this.tenantContext.schoolId;
+    const where: Prisma.PaymentNoticeWhereInput = forSchool(schoolId, {});
+    if (query.status) {
+      where.status = query.status;
+    }
+
+    const [rows, total] = await this.prisma.$transaction([
+      this.prisma.paymentNotice.findMany({
+        where,
+        orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+        skip: (query.page - 1) * query.pageSize,
+        take: query.pageSize,
+        include: noticeStaffInclude,
+      }),
+      this.prisma.paymentNotice.count({ where }),
+    ]);
+
+    return paginate(rows.map(toStaffRecord), total, query.page, query.pageSize);
+  }
+
+  // v0.10 step 3c plan items 1-3 (SPEC_V0.10.md §4/§5) — ONE transaction:
+  // SELECT the notice FOR UPDATE (Postgres's own row lock is what
+  // guarantees "decided at most once" here — see reject below for the
+  // same guarantee via a plain conditional UPDATE instead; DECISIONS.md
+  // has the full argument), THEN the student lock (inside
+  // createLockedPaymentEntry), THEN the receipt-counter lock (also
+  // inside it) — notice row, student, receipt-counter is the fixed order
+  // lock-keys.ts documents. A concurrent reject or second confirm on the
+  // SAME notice blocks on the FOR UPDATE until this transaction ends,
+  // then re-reads status as no-longer-PENDING and 409s; it is never
+  // serialized against a confirm of a DIFFERENT notice at all (correct —
+  // they don't contend for anything but the student/receipt locks they
+  // already always contended for).
+  async confirmPaymentNotice(
+    noticeId: string,
+    dto: ConfirmPaymentNoticeDto,
+    currentUser: AuthenticatedUser,
+  ): Promise<{ record: PaymentNoticeStaffRecord; replayed: boolean }> {
+    const schoolId = this.tenantContext.schoolId;
+
+    // Cheap pre-check, same reasoning as reverseEntry's own pre-read: the
+    // authoritative check is the locked re-read just below.
+    const exists = await this.prisma.paymentNotice.findFirst({ where: { schoolId, id: noticeId } });
+    if (!exists) {
+      throw new NotFoundException("Payment notice not found.");
+    }
+
+    try {
+      const outcome = await runLockedTransaction(this.prisma, async (tx) => {
+        const rows = await tx.$queryRaw<PaymentNoticeLockRow[]>`
+          SELECT id, student_id AS "studentId", bank_reference AS "bankReference",
+                 status, transfer_date AS "transferDate", idempotency_key AS "idempotencyKey"
+          FROM payment_notices
+          WHERE id = ${noticeId}::uuid AND school_id = ${schoolId}::uuid
+          FOR UPDATE
+        `;
+        const notice = rows[0];
+        if (!notice) {
+          return { kind: "notFound" as const };
+        }
+
+        if (notice.status !== PaymentNoticeStatus.PENDING) {
+          // Plan item 2 — a retry with the SAME key that already decided
+          // THIS notice (CONFIRMED) replays; anything else about an
+          // already-decided notice (REJECTED, or CONFIRMED with a
+          // different/absent key) is a genuine conflict.
+          if (notice.status === PaymentNoticeStatus.CONFIRMED && notice.idempotencyKey === dto.idempotencyKey) {
+            return { kind: "replay" as const };
+          }
+          return { kind: "alreadyDecided" as const, status: notice.status };
+        }
+
+        // v0.10 step 3c — TEST SEAM, no-op in production. See the static
+        // property's own comment for why this exists.
+        await FeesService.testHookAfterNoticeLockAcquired();
+
+        // Plan item 3 — 409 if an ACTIVE (unreversed) BANK_TRANSFER
+        // PAYMENT already exists for this school under the same
+        // normalized reference. Normalization is applied identically on
+        // both sides (JS here, the matching SQL expression on the
+        // column) so formatting differences (case, stray whitespace)
+        // don't let the same real-world transfer be confirmed twice
+        // under two notices. BACKLOG.md — createPayment itself has no
+        // equivalent guard.
+        const normalizedReference = normalizeReference(notice.bankReference);
+        const duplicates = await tx.$queryRaw<{ id: string; receiptNumber: number }[]>`
+          SELECT le.id, le.receipt_number AS "receiptNumber"
+          FROM ledger_entries le
+          WHERE le.school_id = ${schoolId}::uuid
+            AND le.type = 'PAYMENT'
+            AND le.method = 'BANK_TRANSFER'
+            AND UPPER(regexp_replace(le.reference, '\\s+', '', 'g')) = ${normalizedReference}
+            AND NOT EXISTS (SELECT 1 FROM ledger_entries rv WHERE rv.reverses_entry_id = le.id)
+          LIMIT 1
+        `;
+        if (duplicates[0]) {
+          return { kind: "duplicateTransfer" as const, receiptNumber: duplicates[0].receiptNumber };
+        }
+
+        const entryDate = notice.transferDate.toISOString().slice(0, 10);
+        const paymentResult = await this.createLockedPaymentEntry(
+          tx,
+          schoolId,
+          notice.studentId,
+          {
+            amountKobo: dto.amountKobo,
+            method: PaymentMethod.BANK_TRANSFER,
+            reference: notice.bankReference,
+            idempotencyKey: dto.idempotencyKey,
+            entryDate,
+          },
+          currentUser,
+        );
+        if (paymentResult.kind === "existing") {
+          // This exact key already names a DIFFERENT ledger entry (not
+          // one this confirm just created) — the notice must NOT be
+          // confirmed against it. Rolls back the whole transaction, same
+          // as any other thrown error inside runLockedTransaction.
+          throw new ConflictException("This idempotency key was already used for a different payment.");
+        }
+
+        const updated = await tx.paymentNotice.update({
+          where: { id: noticeId },
+          data: {
+            status: PaymentNoticeStatus.CONFIRMED,
+            decidedByUserId: currentUser.userId,
+            decidedAt: new Date(),
+            ledgerEntryId: paymentResult.entry.id,
+            idempotencyKey: dto.idempotencyKey,
+          },
+        });
+        return { kind: "confirmed" as const, id: updated.id };
+      });
+
+      switch (outcome.kind) {
+        case "notFound":
+          throw new NotFoundException("Payment notice not found.");
+        case "alreadyDecided":
+          throw new ConflictException(`This payment notice has already been ${outcome.status.toLowerCase()}.`);
+        case "duplicateTransfer":
+          throw new ConflictException(`A payment with this bank reference already exists (receipt #${outcome.receiptNumber}).`);
+        case "replay": {
+          const replayed = await this.prisma.paymentNotice.findUniqueOrThrow({ where: { id: noticeId }, include: noticeStaffInclude });
+          return { record: toStaffRecord(replayed), replayed: true };
+        }
+        case "confirmed": {
+          const confirmed = await this.prisma.paymentNotice.findUniqueOrThrow({ where: { id: outcome.id }, include: noticeStaffInclude });
+          return { record: toStaffRecord(confirmed), replayed: false };
+        }
+      }
+    } catch (error) {
+      // payment_notices' OWN partial unique index on (school_id,
+      // idempotency_key) — this exact key is already recorded against a
+      // DIFFERENT notice's confirmation (not caught by the "existing"
+      // branch above, which only sees ledger_entries).
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+        throw new ConflictException("This idempotency key was already used to confirm a different payment notice.");
+      }
+      throw error;
+    }
+  }
+
+  // v0.10 step 3c plan item 1 — reject needs none of confirm's machinery:
+  // a single conditional UPDATE, no transaction, no advisory lock.
+  // Postgres's own row-level lock on this UPDATE's WHERE clause is the
+  // ENTIRE guarantee that a notice is decided at most once here — a
+  // concurrent confirm/reject on the same row blocks until this commits,
+  // then re-evaluates WHERE status = 'PENDING' and matches zero rows.
+  // The payment_notices_no_redecision_trg guard trigger (migration
+  // 20261217090759) is a backstop against some FUTURE write that forgets
+  // this WHERE clause, not load-bearing for THIS method's own
+  // correctness.
+  async rejectPaymentNotice(noticeId: string, dto: RejectPaymentNoticeDto, currentUser: AuthenticatedUser): Promise<PaymentNoticeStaffRecord> {
+    const schoolId = this.tenantContext.schoolId;
+
+    const exists = await this.prisma.paymentNotice.findFirst({ where: { schoolId, id: noticeId } });
+    if (!exists) {
+      throw new NotFoundException("Payment notice not found.");
+    }
+
+    const result = await this.prisma.paymentNotice.updateMany({
+      where: { id: noticeId, schoolId, status: PaymentNoticeStatus.PENDING },
+      data: {
+        status: PaymentNoticeStatus.REJECTED,
+        decidedByUserId: currentUser.userId,
+        decidedAt: new Date(),
+        reason: dto.reason,
+      },
+    });
+
+    if (result.count === 0) {
+      throw new ConflictException("This payment notice has already been decided.");
+    }
+
+    const updated = await this.prisma.paymentNotice.findUniqueOrThrow({ where: { id: noticeId }, include: noticeStaffInclude });
+    return toStaffRecord(updated);
+  }
+
   // v0.10 step 2 (SPEC_V0.10.md §4) — review item 3: the DB aggregate
   // (GROUP BY type and effective term, reversals joined to the type AND
   // term they reverse) is the source of truth; computeBalance/
@@ -1035,6 +1356,55 @@ function toLedgerEntryRecord(entry: LedgerEntryRow, reversedByEntryId: string | 
     recordedByUserId: entry.recordedByUserId,
     createdAt: entry.createdAt.toISOString(),
     reversedByEntryId,
+  };
+}
+
+// v0.10 step 3c — same normalization applied on both sides of the
+// duplicate-transfer guard (confirmPaymentNotice): trimmed, internal
+// whitespace collapsed away entirely (not just trimmed), uppercased.
+// Catches "trx-123", " TRX-123 ", and "trx 123" as the same reference
+// without touching what is actually stored on the ledger entry (the
+// original, as-entered bankReference).
+function normalizeReference(reference: string): string {
+  return reference.trim().replace(/\s+/g, "").toUpperCase();
+}
+
+function toParentRecord(row: PaymentNoticeParentRow): PaymentNoticeRecord {
+  return {
+    id: row.id,
+    studentId: row.studentId,
+    amountKobo: row.amountKobo,
+    transferDate: row.transferDate.toISOString().slice(0, 10),
+    bankReference: row.bankReference,
+    status: row.status,
+    reason: row.reason,
+    receiptNumber: row.ledgerEntry?.receiptNumber ?? null,
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+function toStaffRecord(row: PaymentNoticeStaffRow): PaymentNoticeStaffRecord {
+  const enrollment = row.student.enrollments[0] ?? null;
+  return {
+    id: row.id,
+    studentId: row.studentId,
+    amountKobo: row.amountKobo,
+    transferDate: row.transferDate.toISOString().slice(0, 10),
+    bankReference: row.bankReference,
+    status: row.status,
+    reason: row.reason,
+    receiptNumber: row.ledgerEntry?.receiptNumber ?? null,
+    createdAt: row.createdAt.toISOString(),
+    sentByUserId: row.sentByUserId,
+    decidedByUserId: row.decidedByUserId,
+    decidedAt: row.decidedAt?.toISOString() ?? null,
+    ledgerEntryId: row.ledgerEntryId,
+    student: {
+      firstName: row.student.firstName,
+      lastName: row.student.lastName,
+      admissionNumber: row.student.admissionNumber,
+      classArmLabel: enrollment ? `${enrollment.classArm.classLevel.name} ${enrollment.classArm.name}` : null,
+    },
   };
 }
 
