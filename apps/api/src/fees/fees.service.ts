@@ -9,7 +9,7 @@ import { PaginationQueryDto } from "../common/pagination/pagination-query.dto";
 import { throwIfForeignKeyConstraint, throwIfUniqueConstraint } from "../common/prisma/prisma-errors";
 import { runLockedTransaction } from "../common/prisma/locked-transaction";
 import { mapLockContentionError } from "../common/filters/all-exceptions.filter";
-import { receiptCounterLockKey, studentLockKey } from "../grades/lock-keys";
+import { paymentReferenceLockKey, receiptCounterLockKey, studentLockKey } from "../grades/lock-keys";
 import { SKIP_AUDIT } from "../common/decorators/audit.decorator";
 import type { AuthenticatedUser } from "../common/types/authenticated-user";
 import type {
@@ -75,7 +75,17 @@ interface PaymentNoticeLockRow {
   bankReference: string;
   status: PaymentNoticeStatus;
   transferDate: Date;
-  idempotencyKey: string | null;
+  // Fix round, review item 3 — renamed from the column's original name
+  // (idempotency_key) to confirm_idempotency_key: it is CONFIRM's own
+  // idempotency key (ConfirmPaymentNoticeDto.idempotencyKey), never set
+  // by notice creation (which is deduped by content instead — see
+  // createPaymentNotice). Migration 20261218000000.
+  confirmIdempotencyKey: string | null;
+  // Fix round, review item 2 — needed to compare the dto's amountKobo
+  // against the amount an earlier confirm with this SAME key actually
+  // recorded, so a replay only replays when the body truly matches (see
+  // the status !== PENDING branch below).
+  ledgerEntryId: string | null;
 }
 
 const MAX_PENDING_PAYMENT_NOTICES_PER_STUDENT = 10;
@@ -126,6 +136,17 @@ export class FeesService {
   // SELECT ... FOR UPDATE) genuinely blocks on it rather than racing
   // past. See confirmPaymentNotice's own call site.
   static testHookAfterNoticeLockAcquired: () => Promise<void> = async () => {};
+
+  // Fix round, review item 1 — TEST SEAM, no-op in production. Same
+  // reasoning as the hooks above. Called from confirmPaymentNotice,
+  // AFTER the duplicate-transfer guard's own check has found nothing AND
+  // while this confirm still holds the new paymentReferenceLockKey
+  // advisory lock (lock-keys.ts), before the payment itself is created.
+  // Lets a test pause a confirm mid-transaction, WHILE it still holds
+  // that reference lock, to prove a concurrent confirm of a DIFFERENT
+  // notice/student under the SAME bank reference genuinely blocks on it
+  // rather than racing past and creating a second, duplicate payment.
+  static testHookAfterDuplicateTransferCheck: () => Promise<void> = async () => {};
 
   // GET /fees/students (SPEC_V0.10.md §5) — the Bursar's own, narrower
   // lookup. Deliberately NOT a call into StudentsService: the Bursar must
@@ -963,26 +984,56 @@ export class FeesService {
   // two concurrent sends for the same child could both read count=9 and
   // both insert, landing at 11. No receipt-counter lock — a notice never
   // touches receipt numbering.
-  async createPaymentNotice(studentId: string, dto: CreatePaymentNoticeDto, currentUser: AuthenticatedUser): Promise<PaymentNoticeRecord> {
+  //
+  // Fix round, review item 3 — idempotent by CONTENT, not by a dedicated
+  // key: this DTO deliberately has no idempotencyKey field (unchanged
+  // from the original build — a notice still moves no money, so there is
+  // nothing for a key to protect that content-matching doesn't already
+  // cover). A double-click/retried submit for the SAME child with the
+  // SAME amount, transferDate, and normalized bank reference as an
+  // EXISTING PENDING notice replays that notice instead of creating a
+  // second one — checked against PENDING notices only (an already-
+  // decided notice with the same content is a genuinely new claim, not a
+  // retry of the old one) and BEFORE the 10-PENDING cap below, so a
+  // retry of an already-at-cap notice never 409s against its own cap.
+  async createPaymentNotice(
+    studentId: string,
+    dto: CreatePaymentNoticeDto,
+    currentUser: AuthenticatedUser,
+  ): Promise<{ record: PaymentNoticeRecord; replayed: boolean }> {
     const schoolId = this.tenantContext.schoolId;
 
     if (dto.transferDate > schoolToday()) {
       throw new BadRequestException("transferDate cannot be in the future.");
     }
 
-    const created = await runLockedTransaction(this.prisma, async (tx) => {
+    const normalizedReference = normalizeReference(dto.bankReference);
+
+    const outcome = await runLockedTransaction(this.prisma, async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${studentLockKey(schoolId, studentId)}))`;
 
-      const pendingCount = await tx.paymentNotice.count({
+      const pending = await tx.paymentNotice.findMany({
         where: { schoolId, studentId, status: PaymentNoticeStatus.PENDING },
+        include: noticeParentInclude,
       });
-      if (pendingCount >= MAX_PENDING_PAYMENT_NOTICES_PER_STUDENT) {
+
+      const duplicate = pending.find(
+        (notice) =>
+          notice.amountKobo === dto.amountKobo &&
+          notice.transferDate.toISOString().slice(0, 10) === dto.transferDate &&
+          normalizeReference(notice.bankReference) === normalizedReference,
+      );
+      if (duplicate) {
+        return { kind: "replay" as const, notice: duplicate };
+      }
+
+      if (pending.length >= MAX_PENDING_PAYMENT_NOTICES_PER_STUDENT) {
         throw new ConflictException(
           `This student already has ${MAX_PENDING_PAYMENT_NOTICES_PER_STUDENT} payment notices awaiting a decision. Wait for one to be confirmed or rejected before sending another.`,
         );
       }
 
-      return tx.paymentNotice.create({
+      const created = await tx.paymentNotice.create({
         data: {
           schoolId,
           studentId,
@@ -993,9 +1044,10 @@ export class FeesService {
         },
         include: noticeParentInclude,
       });
+      return { kind: "created" as const, notice: created };
     });
 
-    return toParentRecord(created);
+    return { record: toParentRecord(outcome.notice), replayed: outcome.kind === "replay" };
   }
 
   // v0.10 step 3c — studentId already validated by MeService (same
@@ -1044,19 +1096,20 @@ export class FeesService {
     return paginate(rows.map(toStaffRecord), total, query.page, query.pageSize);
   }
 
-  // v0.10 step 3c plan items 1-3 (SPEC_V0.10.md §4/§5) — ONE transaction:
-  // SELECT the notice FOR UPDATE (Postgres's own row lock is what
-  // guarantees "decided at most once" here — see reject below for the
-  // same guarantee via a plain conditional UPDATE instead; DECISIONS.md
-  // has the full argument), THEN the student lock (inside
-  // createLockedPaymentEntry), THEN the receipt-counter lock (also
-  // inside it) — notice row, student, receipt-counter is the fixed order
-  // lock-keys.ts documents. A concurrent reject or second confirm on the
-  // SAME notice blocks on the FOR UPDATE until this transaction ends,
-  // then re-reads status as no-longer-PENDING and 409s; it is never
-  // serialized against a confirm of a DIFFERENT notice at all (correct —
-  // they don't contend for anything but the student/receipt locks they
-  // already always contended for).
+  // v0.10 step 3c plan items 1-3, fix round items 1-2 (SPEC_V0.10.md
+  // §4/§5) — ONE transaction: SELECT the notice FOR UPDATE (Postgres's
+  // own row lock is what guarantees "decided at most once" here — see
+  // reject below for the same guarantee via a plain conditional UPDATE
+  // instead; DECISIONS.md has the full argument), THEN the
+  // paymentReferenceLockKey advisory lock (fix round item 1, lock-keys.ts),
+  // THEN the student lock (inside createLockedPaymentEntry), THEN the
+  // receipt-counter lock (also inside it) — notice row, reference,
+  // student, receipt-counter is the fixed order lock-keys.ts documents.
+  // A concurrent reject or second confirm on the SAME notice blocks on
+  // the FOR UPDATE until this transaction ends, then re-reads status as
+  // no-longer-PENDING and 409s; it is never serialized against a confirm
+  // of a DIFFERENT notice at all UNLESS they share a bank reference, in
+  // which case the reference lock below is what serializes them instead.
   async confirmPaymentNotice(
     noticeId: string,
     dto: ConfirmPaymentNoticeDto,
@@ -1075,7 +1128,8 @@ export class FeesService {
       const outcome = await runLockedTransaction(this.prisma, async (tx) => {
         const rows = await tx.$queryRaw<PaymentNoticeLockRow[]>`
           SELECT id, student_id AS "studentId", bank_reference AS "bankReference",
-                 status, transfer_date AS "transferDate", idempotency_key AS "idempotencyKey"
+                 status, transfer_date AS "transferDate",
+                 confirm_idempotency_key AS "confirmIdempotencyKey", ledger_entry_id AS "ledgerEntryId"
           FROM payment_notices
           WHERE id = ${noticeId}::uuid AND school_id = ${schoolId}::uuid
           FOR UPDATE
@@ -1090,7 +1144,16 @@ export class FeesService {
           // THIS notice (CONFIRMED) replays; anything else about an
           // already-decided notice (REJECTED, or CONFIRMED with a
           // different/absent key) is a genuine conflict.
-          if (notice.status === PaymentNoticeStatus.CONFIRMED && notice.idempotencyKey === dto.idempotencyKey) {
+          if (notice.status === PaymentNoticeStatus.CONFIRMED && notice.confirmIdempotencyKey === dto.idempotencyKey) {
+            // Fix round item 2 — the key matching is not enough on its
+            // own: the SAME key reused with a DIFFERENT amountKobo must
+            // still 409, same contract as resolvePaymentReplay's own
+            // body comparison. notice.ledgerEntryId is guaranteed set
+            // here (the status-shape CHECK requires it for CONFIRMED).
+            const confirmedEntry = await tx.ledgerEntry.findUniqueOrThrow({ where: { id: notice.ledgerEntryId! } });
+            if (confirmedEntry.amountKobo !== dto.amountKobo) {
+              throw new ConflictException("This idempotency key was already used for a different payment.");
+            }
             return { kind: "replay" as const };
           }
           return { kind: "alreadyDecided" as const, status: notice.status };
@@ -1100,6 +1163,16 @@ export class FeesService {
         // property's own comment for why this exists.
         await FeesService.testHookAfterNoticeLockAcquired();
 
+        // Fix round item 1 — the reference advisory lock, taken BEFORE
+        // the duplicate-transfer check it protects (lock-keys.ts has the
+        // full race this closes). Held until this transaction ends, so
+        // it spans both the check below AND the payment creation that
+        // follows it — the exact gap where two confirms for different
+        // notices under the same reference could otherwise both pass
+        // the check and both create a payment.
+        const normalizedReference = normalizeReference(notice.bankReference);
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${paymentReferenceLockKey(schoolId, normalizedReference)}))`;
+
         // Plan item 3 — 409 if an ACTIVE (unreversed) BANK_TRANSFER
         // PAYMENT already exists for this school under the same
         // normalized reference. Normalization is applied identically on
@@ -1108,7 +1181,6 @@ export class FeesService {
         // don't let the same real-world transfer be confirmed twice
         // under two notices. BACKLOG.md — createPayment itself has no
         // equivalent guard.
-        const normalizedReference = normalizeReference(notice.bankReference);
         const duplicates = await tx.$queryRaw<{ id: string; receiptNumber: number }[]>`
           SELECT le.id, le.receipt_number AS "receiptNumber"
           FROM ledger_entries le
@@ -1122,6 +1194,14 @@ export class FeesService {
         if (duplicates[0]) {
           return { kind: "duplicateTransfer" as const, receiptNumber: duplicates[0].receiptNumber };
         }
+
+        // Fix round item 1 — TEST SEAM, no-op in production. See the
+        // static property's own comment for why this exists: called
+        // only once the duplicate check above has found nothing, while
+        // the reference lock above is still held, so a test can pause a
+        // confirm here and prove a concurrent confirm under the same
+        // reference genuinely blocks on that lock rather than racing past.
+        await FeesService.testHookAfterDuplicateTransferCheck();
 
         const entryDate = notice.transferDate.toISOString().slice(0, 10);
         const paymentResult = await this.createLockedPaymentEntry(
@@ -1152,7 +1232,7 @@ export class FeesService {
             decidedByUserId: currentUser.userId,
             decidedAt: new Date(),
             ledgerEntryId: paymentResult.entry.id,
-            idempotencyKey: dto.idempotencyKey,
+            confirmIdempotencyKey: dto.idempotencyKey,
           },
         });
         return { kind: "confirmed" as const, id: updated.id };
@@ -1166,8 +1246,13 @@ export class FeesService {
         case "duplicateTransfer":
           throw new ConflictException(`A payment with this bank reference already exists (receipt #${outcome.receiptNumber}).`);
         case "replay": {
+          // Fix round item 2 — a replay writes no second audit_logs row:
+          // nothing new actually happened. Same SKIP_AUDIT tagging
+          // convention as resolvePaymentReplay/resolveRefundReplay.
           const replayed = await this.prisma.paymentNotice.findUniqueOrThrow({ where: { id: noticeId }, include: noticeStaffInclude });
-          return { record: toStaffRecord(replayed), replayed: true };
+          const record = toStaffRecord(replayed) as PaymentNoticeStaffRecord & Record<symbol, unknown>;
+          record[SKIP_AUDIT] = true;
+          return { record, replayed: true };
         }
         case "confirmed": {
           const confirmed = await this.prisma.paymentNotice.findUniqueOrThrow({ where: { id: outcome.id }, include: noticeStaffInclude });

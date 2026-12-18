@@ -37,6 +37,7 @@ describe("Payment notices (e2e) — SPEC_V0.10.md §4/§5/§6, v0.10 step 3c", (
   let sunriseAdminToken: string;
   let sunriseBursarToken: string;
   let sunriseTeacherToken: string;
+  let sunriseStudentToken: string;
   let hillcrestAdminToken: string;
 
   let family1: Family;
@@ -153,6 +154,28 @@ describe("Payment notices (e2e) — SPEC_V0.10.md §4/§5/§6, v0.10 step 3c", (
     family1 = await setupFamily("F1");
     family2 = await setupFamily("F2");
 
+    // Fix round item 4 — a STUDENT token, for the role matrix below
+    // (PARENT and STUDENT are both 403 on every staff-only route). One
+    // more /auth/login call (7 total for the whole file), still well
+    // under the 10/60s throttle.
+    const studentForTokenId = await createScratchStudent(sunriseId);
+    const studentPasswordHash = await bcrypt.hash(SEED_PASSWORD, 4);
+    const studentUsername = `E2ENOTICESTU${Date.now()}`;
+    const studentUser = await prisma.user.create({
+      data: {
+        schoolId: sunriseId,
+        role: UserRole.STUDENT,
+        username: studentUsername,
+        studentId: studentForTokenId,
+        firstName: "Notice",
+        lastName: "Student",
+        passwordHash: studentPasswordHash,
+        mustChangePassword: false,
+      },
+    });
+    createdUserIds.push(studentUser.id);
+    sunriseStudentToken = await loginAs(app, studentUsername, "sunrise");
+
     const hillcrestStudent = await prisma.student.create({
       data: {
         schoolId: hillcrestId,
@@ -204,6 +227,35 @@ describe("Payment notices (e2e) — SPEC_V0.10.md §4/§5/§6, v0.10 step 3c", (
       expect(list.body.items[0].receiptNumber).toBeNull(); // still PENDING
     });
 
+    // Fix round item 3 — createPaymentNotice has no idempotencyKey field
+    // (unchanged); a double-click/retry is instead deduped by content
+    // against this child's existing PENDING notices.
+    it("a retry with the SAME amount/transferDate/normalized reference against an existing PENDING notice replays it, not a second row", async () => {
+      const parentToken = family1.parentToken;
+      const childId = await newChildFor(family1);
+      const reference = `  gtb-${randomUUID()}  `;
+
+      const first = await request(app.getHttpServer())
+        .post(`/api/v1/me/children/${childId}/fees/payment-notices`)
+        .set(auth(parentToken))
+        .send({ amountKobo: 1_500_00, transferDate: schoolToday(), bankReference: reference });
+      expect(first.status).toBe(201);
+      expect(first.headers["idempotent-replayed"]).toBeUndefined();
+
+      // Same claim, different case/whitespace on the reference — still
+      // the same normalized reference.
+      const second = await request(app.getHttpServer())
+        .post(`/api/v1/me/children/${childId}/fees/payment-notices`)
+        .set(auth(parentToken))
+        .send({ amountKobo: 1_500_00, transferDate: schoolToday(), bankReference: reference.trim().toUpperCase() });
+      expect(second.status).toBe(201);
+      expect(second.headers["idempotent-replayed"]).toBe("true");
+      expect(second.body.id).toBe(first.body.id);
+
+      const count = await prisma.paymentNotice.count({ where: { studentId: childId } });
+      expect(count).toBe(1);
+    });
+
     it("400s a transferDate in the future, a non-positive amount, and a blank bankReference", async () => {
       const parentToken = family1.parentToken;
       const childId = await newChildFor(family1);
@@ -248,6 +300,17 @@ describe("Payment notices (e2e) — SPEC_V0.10.md §4/§5/§6, v0.10 step 3c", (
         .post(`/api/v1/me/children/${otherChildId}/fees/payment-notices`)
         .set(auth(family1.parentToken))
         .send({ amountKobo: 1_00, transferDate: schoolToday(), bankReference: "x" });
+      expect(response.status).toBe(404);
+    });
+
+    // Fix round item 4 — the same cross-family 404, but on the parent's
+    // OWN list (not just the POST above): a real child outside this
+    // parent's family must 404 there too, never leak existence via 200.
+    it("404s cross-family on the parent's OWN list too", async () => {
+      const otherChildId = await newChildFor(family2);
+      const response = await request(app.getHttpServer())
+        .get(`/api/v1/me/children/${otherChildId}/fees/payment-notices`)
+        .set(auth(family1.parentToken));
       expect(response.status).toBe(404);
     });
 
@@ -316,6 +379,70 @@ describe("Payment notices (e2e) — SPEC_V0.10.md §4/§5/§6, v0.10 step 3c", (
       expect(unauth.status).toBe(401);
       const asTeacher = await request(app.getHttpServer()).get("/api/v1/fees/payment-notices").set(auth(sunriseTeacherToken));
       expect(asTeacher.status).toBe(403);
+    });
+
+    // Fix round item 4 — tenant isolation on the staff queue itself, not
+    // just a single cross-tenant lookup: a Hillcrest reviewer's OWN list
+    // must contain none of this file's Sunrise notices.
+    it("tenant isolation: a Hillcrest admin's list contains no Sunrise notices", async () => {
+      const childId = await newChildFor(family1);
+      await createNoticeViaApi(family1.parentToken, childId);
+
+      const hillcrestList = await request(app.getHttpServer())
+        .get("/api/v1/fees/payment-notices")
+        .query({ pageSize: 100 })
+        .set(auth(hillcrestAdminToken));
+      expect(hillcrestList.status).toBe(200);
+
+      const sunriseStudentIds = new Set(createdStudentIds);
+      for (const item of hillcrestList.body.items as { studentId: string }[]) {
+        expect(sunriseStudentIds.has(item.studentId)).toBe(false);
+      }
+    });
+  });
+
+  // Fix round item 4 — the role matrix for all 5 routes, enforced in
+  // BOTH directions: a parent-only account must never reach a staff-only
+  // route, and a staff account (however senior) must never reach a
+  // parent-only one. Additional to, not a replacement for, the scattered
+  // single-role 403 checks already in each route's own describe block
+  // above/below (never loosen a negative sweep — add to it).
+  describe("role matrix — SPEC_V0.10.md §5's table enforced in both directions", () => {
+    it("PARENT and STUDENT tokens are 403 on every staff-only route", async () => {
+      const childId = await newChildFor(family1);
+      const notice = await createNoticeViaApi(family1.parentToken, childId);
+
+      for (const token of [family1.parentToken, sunriseStudentToken]) {
+        const list = await request(app.getHttpServer()).get("/api/v1/fees/payment-notices").set(auth(token));
+        expect(list.status).toBe(403);
+
+        const confirm = await request(app.getHttpServer())
+          .post(`/api/v1/fees/payment-notices/${notice.id}/confirm`)
+          .set(auth(token))
+          .send({ amountKobo: notice.amountKobo, idempotencyKey: randomUUID() });
+        expect(confirm.status).toBe(403);
+
+        const reject = await request(app.getHttpServer())
+          .post(`/api/v1/fees/payment-notices/${notice.id}/reject`)
+          .set(auth(token))
+          .send({ reason: "x" });
+        expect(reject.status).toBe(403);
+      }
+    });
+
+    it("TEACHER, SCHOOL_ADMIN, and BURSAR tokens are 403 on both parent-only routes", async () => {
+      const childId = await newChildFor(family1);
+
+      for (const token of [sunriseTeacherToken, sunriseAdminToken, sunriseBursarToken]) {
+        const post = await request(app.getHttpServer())
+          .post(`/api/v1/me/children/${childId}/fees/payment-notices`)
+          .set(auth(token))
+          .send({ amountKobo: 1_00, transferDate: schoolToday(), bankReference: "x" });
+        expect(post.status).toBe(403);
+
+        const get = await request(app.getHttpServer()).get(`/api/v1/me/children/${childId}/fees/payment-notices`).set(auth(token));
+        expect(get.status).toBe(403);
+      }
     });
   });
 
@@ -423,6 +550,65 @@ describe("Payment notices (e2e) — SPEC_V0.10.md §4/§5/§6, v0.10 step 3c", (
         expect(second.status).toBe(201);
         expect(second.headers["idempotent-replayed"]).toBe("true");
         expect(second.body.ledgerEntryId).toBe(first.body.ledgerEntryId);
+
+        const paymentCount = await prisma.ledgerEntry.count({ where: { studentId: childId, type: "PAYMENT" } });
+        expect(paymentCount).toBe(1);
+      });
+
+      // Fix round item 2(a) — the replay above writes no second
+      // audit_logs row: nothing new actually happened (SKIP_AUDIT, same
+      // convention as createPayment's own replay).
+      it("a replayed confirm writes no second audit_logs row", async () => {
+        const parentToken = family1.parentToken;
+        const childId = await newChildFor(family1);
+        const notice = await createNoticeViaApi(parentToken, childId);
+        const key = randomUUID();
+
+        const first = await request(app.getHttpServer())
+          .post(`/api/v1/fees/payment-notices/${notice.id}/confirm`)
+          .set(auth(sunriseBursarToken))
+          .send({ amountKobo: notice.amountKobo, idempotencyKey: key });
+        expect(first.status).toBe(201);
+
+        const auditAfterFirst = await prisma.auditLog.count({
+          where: { schoolId: sunriseId, entityType: "paymentNotice", action: "paymentNotice.confirm", entityId: notice.id },
+        });
+        expect(auditAfterFirst).toBe(1);
+
+        const second = await request(app.getHttpServer())
+          .post(`/api/v1/fees/payment-notices/${notice.id}/confirm`)
+          .set(auth(sunriseBursarToken))
+          .send({ amountKobo: notice.amountKobo, idempotencyKey: key });
+        expect(second.status).toBe(201);
+        expect(second.headers["idempotent-replayed"]).toBe("true");
+
+        const auditAfterReplay = await prisma.auditLog.count({
+          where: { schoolId: sunriseId, entityType: "paymentNotice", action: "paymentNotice.confirm", entityId: notice.id },
+        });
+        expect(auditAfterReplay).toBe(1);
+      });
+
+      // Fix round item 2(b) — the key matching alone is not enough: a
+      // retry with the SAME key but a DIFFERENT amountKobo against an
+      // already-CONFIRMED notice must still 409, same contract as
+      // resolvePaymentReplay's own body comparison for createPayment.
+      it("the SAME idempotencyKey with a DIFFERENT amountKobo against an already-CONFIRMED notice — 409, not a replay", async () => {
+        const parentToken = family1.parentToken;
+        const childId = await newChildFor(family1);
+        const notice = await createNoticeViaApi(parentToken, childId);
+        const key = randomUUID();
+
+        const first = await request(app.getHttpServer())
+          .post(`/api/v1/fees/payment-notices/${notice.id}/confirm`)
+          .set(auth(sunriseBursarToken))
+          .send({ amountKobo: notice.amountKobo, idempotencyKey: key });
+        expect(first.status).toBe(201);
+
+        const second = await request(app.getHttpServer())
+          .post(`/api/v1/fees/payment-notices/${notice.id}/confirm`)
+          .set(auth(sunriseBursarToken))
+          .send({ amountKobo: notice.amountKobo + 1_00, idempotencyKey: key });
+        expect(second.status).toBe(409);
 
         const paymentCount = await prisma.ledgerEntry.count({ where: { studentId: childId, type: "PAYMENT" } });
         expect(paymentCount).toBe(1);
@@ -654,6 +840,81 @@ describe("Payment notices (e2e) — SPEC_V0.10.md §4/§5/§6, v0.10 step 3c", (
 
         const paymentCount = await prisma.ledgerEntry.count({ where: { studentId: childId, type: "PAYMENT" } });
         expect(paymentCount).toBe(1);
+      });
+    });
+
+    // Fix round item 1 — deterministic, mutation-checked lock test for
+    // the NEW paymentReferenceLockKey advisory lock (lock-keys.ts),
+    // closing the race the row lock above does NOT cover: two DIFFERENT
+    // notices (different rows, different students) under the SAME bank
+    // reference. Confirm A is paused, via testHookAfterDuplicateTransferCheck,
+    // AFTER its own duplicate-transfer check has already found nothing —
+    // exactly the gap where a second confirm could otherwise race in and
+    // create a second payment under the same reference. Mutation-checked
+    // manually (see the build report): removing the reference lock's
+    // acquisition makes this fail.
+    describe("deterministic concurrency — the duplicate-transfer reference lock", () => {
+      let originalHook: typeof FeesService.testHookAfterDuplicateTransferCheck;
+
+      beforeEach(() => {
+        originalHook = FeesService.testHookAfterDuplicateTransferCheck;
+      });
+
+      afterEach(() => {
+        FeesService.testHookAfterDuplicateTransferCheck = originalHook;
+      });
+
+      it("[deterministic] confirm A (held after its own duplicate-transfer check) blocks confirm B under the same reference; B sees A's commit and 409s", async () => {
+        const childA = await newChildFor(family1);
+        const childB = await newChildFor(family2);
+        const reference = `TRX-${randomUUID()}`;
+        const noticeA = await createNoticeViaApi(family1.parentToken, childA, { bankReference: reference });
+        const noticeB = await createNoticeViaApi(family2.parentToken, childB, { bankReference: reference });
+
+        let hookEnteredAt = 0;
+        let hookReleasedAt = 0;
+        FeesService.testHookAfterDuplicateTransferCheck = async () => {
+          hookEnteredAt = Date.now();
+          await new Promise((resolve) => setTimeout(resolve, 400));
+          hookReleasedAt = Date.now();
+        };
+
+        const confirmAPromise = request(app.getHttpServer())
+          .post(`/api/v1/fees/payment-notices/${noticeA.id}/confirm`)
+          .set(auth(sunriseBursarToken))
+          .send({ amountKobo: noticeA.amountKobo, idempotencyKey: randomUUID() })
+          .then((res) => res);
+
+        const seamDeadline = Date.now() + 10_000;
+        while (hookEnteredAt === 0 && Date.now() < seamDeadline) {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+        expect(hookEnteredAt).toBeGreaterThan(0);
+
+        let confirmBResolvedAt = 0;
+        const confirmBPromise = request(app.getHttpServer())
+          .post(`/api/v1/fees/payment-notices/${noticeB.id}/confirm`)
+          .set(auth(sunriseAdminToken))
+          .send({ amountKobo: noticeB.amountKobo, idempotencyKey: randomUUID() })
+          .then((res) => {
+            confirmBResolvedAt = Date.now();
+            return res;
+          });
+
+        const [resA, resB] = await Promise.all([confirmAPromise, confirmBPromise]);
+
+        expect(resA.status).toBe(201);
+        expect(resB.status).toBe(409);
+        expect(resB.body.message).toContain(`receipt #${resA.body.receiptNumber}`);
+        expect(confirmBResolvedAt).toBeGreaterThanOrEqual(hookReleasedAt);
+
+        const freshB = await prisma.paymentNotice.findUniqueOrThrow({ where: { id: noticeB.id } });
+        expect(freshB.status).toBe("PENDING");
+
+        const paymentCountForReference = await prisma.ledgerEntry.count({
+          where: { reference: reference, type: "PAYMENT", method: "BANK_TRANSFER" },
+        });
+        expect(paymentCountForReference).toBe(1);
       });
     });
   });

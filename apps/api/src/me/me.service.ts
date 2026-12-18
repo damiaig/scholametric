@@ -514,7 +514,11 @@ export class MeService {
   // runs FIRST, then delegates to FeesService with childId already
   // proven to belong to this caller's own family (never a request
   // field FeesService itself re-validates).
-  async createChildPaymentNotice(user: AuthenticatedUser, childId: string, dto: CreatePaymentNoticeDto): Promise<PaymentNoticeRecord> {
+  async createChildPaymentNotice(
+    user: AuthenticatedUser,
+    childId: string,
+    dto: CreatePaymentNoticeDto,
+  ): Promise<{ record: PaymentNoticeRecord; replayed: boolean }> {
     await this.assertChildBelongsToCaller(user.userId, childId);
     return this.feesService.createPaymentNotice(childId, dto, user);
   }

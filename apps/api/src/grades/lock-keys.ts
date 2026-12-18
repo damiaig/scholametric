@@ -53,7 +53,13 @@ export function examYearLockKey(schoolId: string, sessionId: string): string {
 // disjoint resources from both:
 //   1. studentLockKey below — every ledger write (charge generation,
 //      adjustment, and from Step 3: payment, refund, reversal) takes
-//      this, FIRST, before reading or writing anything else.
+//      this, FIRST, before reading or writing anything else. The ONE
+//      exception: confirmPaymentNotice (step 3c fix round) takes the
+//      notice row's own SELECT ... FOR UPDATE first (not an advisory
+//      lock at all — a real Postgres row lock), then
+//      paymentReferenceLockKey below, BEFORE this student lock —
+//      documented there, not here, since it has nothing to do with
+//      studentLockKey's own ordering rule among themselves.
 //   2. the school receipt-counter lock (`fees:receipt-counter:${schoolId}`,
 //      Step 3 adds the builder) — taken ONLY by a payment or refund,
 //      AFTER the student lock above, never before it and never without it.
@@ -69,4 +75,33 @@ export function studentLockKey(schoolId: string, studentId: string): string {
 // mechanism and is never touched by this.
 export function receiptCounterLockKey(schoolId: string): string {
   return `fees:receipt-counter:${schoolId}`;
+}
+
+// v0.10 step 3c fix round (review item 1) — closes a race the first cut
+// of confirmPaymentNotice missed: the duplicate-transfer guard's own
+// "any active payment under this reference" check and the payment it
+// then creates are two separate statements with no lock between them.
+// Without this, two concurrent confirms for TWO DIFFERENT notices (so
+// neither contends on the notice row's own FOR UPDATE, and typically not
+// on studentLockKey either, since they're usually different students)
+// under the SAME bank reference could both run their duplicate check,
+// both see nothing yet, and both create a payment — the exact duplicate
+// the guard exists to prevent.
+//
+// Keyed on the NORMALIZED reference (same normalizeReference() the guard
+// query itself applies in SQL), never the raw one — two confirms whose
+// references differ only by case or stray whitespace must still
+// serialize against each other, for the same reason the guard's own SQL
+// comparison normalizes both sides.
+//
+// Fixed order, confirmPaymentNotice only: notice row (FOR UPDATE, a real
+// row lock, not this) -> this reference lock -> studentLockKey ->
+// receiptCounterLockKey. Taken AFTER the notice row lock (so it's only
+// ever acquired once that notice is confirmed PENDING and worth
+// continuing for) and BEFORE studentLockKey (so a lock-timeout failure
+// here never leaves the student lock held pointlessly). No other code
+// path acquires this lock, so there is no reverse-order deadlock risk to
+// reason about.
+export function paymentReferenceLockKey(schoolId: string, normalizedReference: string): string {
+  return `fees:payment-reference:${schoolId}:${normalizedReference}`;
 }
