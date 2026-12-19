@@ -194,8 +194,12 @@ describe("Payment notices (e2e) — SPEC_V0.10.md §4/§5/§6, v0.10 step 3c", (
   afterAll(async () => {
     try {
       // payment_notices.ledger_entry_id is onDelete: Restrict — must go
-      // before ledger_entries are deleted.
-      await prisma.paymentNotice.deleteMany({ where: { studentId: { in: createdStudentIds } } });
+      // before ledger_entries are deleted. hillcrestStudentId included —
+      // the Hillcrest tenant-isolation test (fix round item 3) creates a
+      // notice directly against it, which would otherwise block
+      // student.deleteMany below (payment_notices.student_id is also
+      // onDelete: Restrict).
+      await prisma.paymentNotice.deleteMany({ where: { studentId: { in: [...createdStudentIds, hillcrestStudentId] } } });
       await deleteLedgerEntriesForStudents(prisma, createdStudentIds);
       await prisma.refreshToken.deleteMany({ where: { userId: { in: createdUserIds } } });
       await prisma.user.deleteMany({ where: { id: { in: createdUserIds } } });
@@ -339,6 +343,39 @@ describe("Payment notices (e2e) — SPEC_V0.10.md §4/§5/§6, v0.10 step 3c", (
       const pendingCount = await prisma.paymentNotice.count({ where: { studentId: childId, status: "PENDING" } });
       expect(pendingCount).toBe(10);
     });
+
+    // Fix round item 2 (2026-12-19 review) — the content-replay check
+    // (item 3 of the PRIOR fix round) runs BEFORE the 10-PENDING cap, so
+    // a child already AT the cap can still re-send (double-click/retry)
+    // one of their own 10 existing notices: 201 + Idempotent-Replayed,
+    // never the cap's own 409.
+    it("a child already AT the 10-PENDING cap can still re-send one of those 10 — 201 + Idempotent-Replayed, not 409", async () => {
+      const parentToken = family1.parentToken;
+      const childId = await newChildFor(family1);
+      const notices = [];
+      for (let i = 0; i < 10; i++) {
+        notices.push(await createNoticeViaApi(parentToken, childId));
+      }
+      const pendingCount = await prisma.paymentNotice.count({ where: { studentId: childId, status: "PENDING" } });
+      expect(pendingCount).toBe(10);
+
+      const target = notices[3];
+      const fresh = await prisma.paymentNotice.findUniqueOrThrow({ where: { id: target.id } });
+      const replay = await request(app.getHttpServer())
+        .post(`/api/v1/me/children/${childId}/fees/payment-notices`)
+        .set(auth(parentToken))
+        .send({
+          amountKobo: fresh.amountKobo,
+          transferDate: fresh.transferDate.toISOString().slice(0, 10),
+          bankReference: fresh.bankReference,
+        });
+      expect(replay.status).toBe(201);
+      expect(replay.headers["idempotent-replayed"]).toBe("true");
+      expect(replay.body.id).toBe(target.id);
+
+      const pendingCountAfter = await prisma.paymentNotice.count({ where: { studentId: childId, status: "PENDING" } });
+      expect(pendingCountAfter).toBe(10);
+    });
   });
 
   describe("GET /fees/payment-notices (staff queue)", () => {
@@ -381,23 +418,46 @@ describe("Payment notices (e2e) — SPEC_V0.10.md §4/§5/§6, v0.10 step 3c", (
       expect(asTeacher.status).toBe(403);
     });
 
-    // Fix round item 4 — tenant isolation on the staff queue itself, not
-    // just a single cross-tenant lookup: a Hillcrest reviewer's OWN list
-    // must contain none of this file's Sunrise notices.
-    it("tenant isolation: a Hillcrest admin's list contains no Sunrise notices", async () => {
-      const childId = await newChildFor(family1);
-      await createNoticeViaApi(family1.parentToken, childId);
+    // Fix round item 3 (2026-12-19 review) — the ORIGINAL version of this
+    // test only ever asserted a NEGATIVE ("Hillcrest's list has no
+    // Sunrise notices"), which passes vacuously if the Hillcrest list is
+    // just empty (e.g. tenant filtering silently broken AND nothing to
+    // filter). Now creates a REAL Hillcrest notice first and asserts
+    // BOTH directions: it shows up in Hillcrest's own list, and a
+    // Sunrise notice created in the same test never shows up in either.
+    it("tenant isolation: a Hillcrest notice appears in Hillcrest's list, never Sunrise's; a Sunrise notice appears in Sunrise's, never Hillcrest's", async () => {
+      const sunriseChildId = await newChildFor(family1);
+      const sunriseNotice = await createNoticeViaApi(family1.parentToken, sunriseChildId);
+
+      const hillcrestAdminUser = await prisma.user.findFirstOrThrow({ where: { schoolId: hillcrestId, email: "admin@hillcrest.test" } });
+      const hillcrestNotice = await prisma.paymentNotice.create({
+        data: {
+          schoolId: hillcrestId,
+          studentId: hillcrestStudentId,
+          sentByUserId: hillcrestAdminUser.id,
+          amountKobo: 3_000_00,
+          transferDate: new Date(`${schoolToday()}T00:00:00Z`),
+          bankReference: `HILLCREST-${randomUUID()}`,
+        },
+      });
 
       const hillcrestList = await request(app.getHttpServer())
         .get("/api/v1/fees/payment-notices")
         .query({ pageSize: 100 })
         .set(auth(hillcrestAdminToken));
       expect(hillcrestList.status).toBe(200);
+      const hillcrestIds = hillcrestList.body.items.map((item: { id: string }) => item.id);
+      expect(hillcrestIds).toContain(hillcrestNotice.id);
+      expect(hillcrestIds).not.toContain(sunriseNotice.id);
 
-      const sunriseStudentIds = new Set(createdStudentIds);
-      for (const item of hillcrestList.body.items as { studentId: string }[]) {
-        expect(sunriseStudentIds.has(item.studentId)).toBe(false);
-      }
+      const sunriseList = await request(app.getHttpServer())
+        .get("/api/v1/fees/payment-notices")
+        .query({ pageSize: 100 })
+        .set(auth(sunriseBursarToken));
+      expect(sunriseList.status).toBe(200);
+      const sunriseIds = sunriseList.body.items.map((item: { id: string }) => item.id);
+      expect(sunriseIds).toContain(sunriseNotice.id);
+      expect(sunriseIds).not.toContain(hillcrestNotice.id);
     });
   });
 

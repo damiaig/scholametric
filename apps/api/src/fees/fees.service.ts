@@ -79,7 +79,7 @@ interface PaymentNoticeLockRow {
   // (idempotency_key) to confirm_idempotency_key: it is CONFIRM's own
   // idempotency key (ConfirmPaymentNoticeDto.idempotencyKey), never set
   // by notice creation (which is deduped by content instead — see
-  // createPaymentNotice). Migration 20261218000000.
+  // createPaymentNotice). Migration 20261218075201.
   confirmIdempotencyKey: string | null;
   // Fix round, review item 2 — needed to compare the dto's amountKobo
   // against the amount an earlier confirm with this SAME key actually

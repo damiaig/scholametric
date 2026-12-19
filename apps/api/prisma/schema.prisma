@@ -1699,7 +1699,7 @@ model PaymentNotice {
   // content-matching doesn't already cover, and no such key column ever
   // existed for it. This column is set, once, in the SAME final UPDATE
   // that sets status = CONFIRMED (never a separate write), and stays
-  // NULL for PENDING and REJECTED (raw CHECK, migration 20261218000000)
+  // NULL for PENDING and REJECTED (raw CHECK, migration 20261218075201)
   // — a completely separate column/index from ledger_entries' own
   // idempotency_key, which dedupes the PAYMENT this notice turns into,
   // not the notice itself.
@@ -1721,7 +1721,7 @@ model PaymentNotice {
   // confirm_idempotency_key NOT NULL; REJECTED requires decided_by_
   // user_id/decided_at NOT NULL, ledger_entry_id NULL,
   // confirm_idempotency_key NULL, and a non-blank reason — fix round,
-  // migration 20261218000000 added the confirm_idempotency_key clauses
+  // migration 20261218075201 added the confirm_idempotency_key clauses
   // and the column rename), the partial unique index
   // (school_id, confirm_idempotency_key) WHERE confirm_idempotency_key
   // IS NOT NULL, and the guard trigger rejecting any UPDATE where

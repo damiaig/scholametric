@@ -10058,7 +10058,9 @@ reason on the first attempt (see the test file's own comment on this). Restored:
 4/4 passed; `git diff` confirmed byte-identical to the committed feature.
 
 **Idempotency key lives on `payment_notices` itself, not just inherited from the created
-`ledgerEntry`** (plan item 2). Storing it directly, with its own partial unique index, gives
+`ledgerEntry`** (plan item 2). [Column renamed `idempotency_key` → `confirm_idempotency_key`
+in the 2026-12-19 fix round below — it was never the parent's own key, only CONFIRM's.]
+Storing it directly, with its own partial unique index, gives
 two independent things: (a) a cheap, single-row comparison to detect "retry with the SAME key
 against an already-CONFIRMED notice" (replay) without a join, and (b) a second guarantee
 layer — a key already used to confirm a DIFFERENT notice collides on `payment_notices`' own
@@ -10135,9 +10137,10 @@ closing the gap where the column could otherwise be set at the wrong time by a f
 STUDENT tokens against all three staff-only routes (`GET .../payment-notices`, confirm,
 reject); TEACHER/SCHOOL_ADMIN/BURSAR tokens against both parent-only routes; a cross-family
 404 on the parent's own `GET` (previously only checked on the `POST`); a Hillcrest-admin list
-containing no Sunrise notices. None of these replace or loosen an existing check (CLAUDE.md
-§8 item 7's "never loosen a negative sweep") — all additive, on top of the single-role checks
-already in each route's own describe block.
+containing no Sunrise notices (tightened to a bidirectional, non-vacuous check in a second
+review pass the same day — see the later entry below). None of these replace or loosen an
+existing check (this step's own build plan: "never loosen the negative sweep") — all
+additive, on top of the single-role checks already in each route's own describe block.
 
 **Item 5 — migration proof, run twice (once before the 2026-12-18 restart, once fresh after).**
 `prisma migrate diff --from-migrations ./prisma/migrations --to-schema-datamodel
@@ -10162,3 +10165,58 @@ the kind of subtle-looking-right-but-isn't logic the rule exists for):
 Each mutation was reverted via direct edit and confirmed `git diff`-clean (byte-identical to
 the committed `fees.service.ts`) before the restore runs, per CLAUDE.md §7 item 8's "the check
 itself is not committed, only its result."
+
+## 2026-12-19 — v0.10 step 3c, second review pass: migration-id typo, two vacuous-check fixes, one gap flagged
+
+A second review of the fix round immediately above, same day. Four small corrections, no
+behavior change beyond the two test fixes:
+
+1. **Comment typo**: `schema.prisma` and `fees.service.ts` referenced the new migration as
+   `20261218000000` in prose comments — the actual directory/migration id is
+   `20261218075201`. Fixed both comments; the migration itself was always correct (the typo
+   was comment-only, never in code that runs or in the migration's own filename).
+
+2. **The 10-PENDING cap test never proved content-replay runs BEFORE the cap.** The fix
+   round above added the replay check and asserted (in prose, in DECISIONS.md and API.md)
+   that it runs before the cap so a retry of an at-cap notice never 409s — but no test
+   actually exercised a child already AT the cap retrying one of their own 10. Added: fill
+   a child to exactly 10 PENDING, then re-send the exact same amount/transferDate/reference
+   as one of those 10 — `201` + `Idempotent-Replayed`, not `409`, and the PENDING count stays
+   at 10 (not 11).
+
+3. **The Hillcrest tenant-isolation test was vacuous.** The version committed in the fix
+   round above only ever created a SUNRISE notice and asserted Hillcrest's list didn't
+   contain it — which would pass identically if Hillcrest's list were simply empty (e.g.
+   tenant filtering silently broken AND nothing on that side to filter would both produce
+   the same green test). Rewritten to create a REAL Hillcrest notice too (direct `prisma`
+   insert against the existing seeded Hillcrest admin and `hillcrestStudentId` — no new
+   login needed) and assert both directions: it appears in Hillcrest's own list and never
+   Sunrise's; a Sunrise notice appears in Sunrise's list and never Hillcrest's. The test
+   file's `afterAll` payment-notice cleanup now also covers `hillcrestStudentId` (its own
+   `onDelete: Restrict` on `student_id` would otherwise block `student.deleteMany`).
+
+4. **Two gaps flagged, not fixed** (`docs/BACKLOG.md` has the durable notes):
+   - `createPaymentNotice`'s own student-lock-protected "count PENDING, then insert" pair
+     (the double-click race the lock exists to prevent) has no deterministic,
+     mutation-checked test — unlike every lock in `confirmPaymentNotice`, it has no test
+     seam to pause it mid-transaction. A real race window exists but is only provable today
+     via genuine concurrency (`Promise.all`), which this codebase's own precedent (e.g.
+     `payments.e2e-spec.ts`'s timing-based concurrency tests) treats as weaker evidence than
+     a deterministic seam.
+   - The duplicate-transfer guard's normalization runs in TWO places that could, in
+     principle, disagree: JS's `/\s+/g` (used for the comparison value, and for
+     `createPaymentNotice`'s own content-replay match) and Postgres's
+     `regexp_replace(reference, '\s+', '', 'g')` (used on the stored column). Both are
+     documented to mean "collapse whitespace," but `\s` in JavaScript's regex engine is
+     Unicode-aware (matches `U+00A0` NBSP and other Unicode space separators); Postgres's
+     ARE regex engine's `\s` is locale-dependent and may not treat `U+00A0` as whitespace
+     under every locale. A bank reference containing an NBSP (plausible if ever pasted from
+     a formatted statement/PDF) could normalize differently on the two sides, letting a
+     genuine duplicate through the guard. Not reproduced or fixed here — flagged for
+     whoever next touches this guard to verify the server's actual locale behavior.
+
+Also fixes two in-text errors in the entry immediately above: the "never loosen a negative
+sweep" rule it cited is this step's own build plan, not CLAUDE.md §8 item 7 (which is about
+where scratch diffs live, unrelated); and the `payment_notices.idempotency_key` → `confirm_
+idempotency_key` rename is now pointed to from the 2026-12-17 entry above that one, where the
+column was first introduced under its original (misleading) name.
