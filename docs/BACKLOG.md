@@ -17,11 +17,33 @@
   explicit in the 3c build plan, not an oversight. If this becomes a real problem, the same
   guard (same normalization, same "active payments only" scope) could be added there too.
 
-- v0.10 step 3b (plan review, open question 6) — **CLOSED, v0.10 step 3c**: `createPayment` and
-  `createRefund`'s hand-rolled "student lock → idempotency pre-check → receipt-counter lock →
-  insert" sequence has a third caller now (`confirmPaymentNotice`), the trigger condition this
-  note itself set. Extracted into a shared helper (its own commit, no behavior change) before any
-  step 3c feature work began — see `docs/DECISIONS.md`, step 3c.
+- v0.10 step 3b (plan review, open question 6) — **CLOSED, v0.10 step 3c**: `createPayment`'s
+  hand-rolled "student lock → idempotency pre-check → receipt-counter lock → insert" sequence
+  has a second caller now (`confirmPaymentNotice`), the trigger condition this note itself set.
+  Extracted into a shared helper (`createLockedPaymentEntry`, its own commit, no behavior change)
+  before any step 3c feature work began — see `docs/DECISIONS.md`, step 3c. `createRefund`
+  deliberately stays on its own separate, un-extracted sequence: its shape genuinely differs (a
+  FIFO credit check sits between the idempotency pre-check and the receipt-counter lock, and it
+  writes `last_refund_number`, not `last_number`) and it has no third caller of its own —
+  extracting a shared helper now would be premature, not a fix for a real duplication.
+
+- v0.10 step 3c fix round (2026-12-18, review item 6) — `payment_notices` has no delete endpoint
+  today, but nothing stops a FUTURE one (or a direct DB operation) from deleting a decided
+  (`CONFIRMED`/`REJECTED`) row: the `payment_notices_no_redecision_trg` guard trigger (migration
+  `20261217090759`) only fires `BEFORE UPDATE`, never `BEFORE DELETE`. Deleting a `CONFIRMED`
+  notice would silently erase the audit trail linking a parent's original claim to the
+  `ledger_entries` row it became (the FK itself survives — `ledgerEntryId`'s `onDelete: Restrict`
+  only protects the `ledger_entries` row from deletion while a notice still points to it, not the
+  reverse). If a delete/archive feature is ever added here, it should reject deleting any
+  non-`PENDING` row, or soft-delete instead.
+
+- v0.10 step 3c fix round (2026-12-18, review item 6) — the duplicate-transfer guard's query
+  (`confirmPaymentNotice`) filters `ledger_entries` on
+  `UPPER(regexp_replace(reference, '\s+', '', 'g'))`, an expression with no matching index —
+  every confirm runs a sequential scan over this school's `ledger_entries` (filtered first by
+  `school_id`/`type`/`method`, so it's bounded by one school's `BANK_TRANSFER` payment volume,
+  not the whole table). Fine at today's volume; if it becomes measurable, add a functional/
+  expression index on exactly that expression.
 
 - v0.10 step 3b fix round 2 (2026-12-16): the dependent-refund guard's soundness (DECISIONS.md,
   2026-12-16) depends on every active adjustment staying `<= ` its term's charge, and that
