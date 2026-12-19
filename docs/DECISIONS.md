@@ -10081,3 +10081,84 @@ a new row (a `PAYMENT`). `reject` is `200` (`@HttpCode(HttpStatus.OK)`) — it m
 existing row and creates nothing, same convention as `/me/homework/:id/complete` and
 `evaluations/:id/publish`. `createPaymentNotice` (the parent's own `POST`) is the POST
 default `201` — it does create a new row (the notice itself), just not a ledger entry.
+
+## 2026-12-19 — v0.10 step 3c fix round: reference lock, replay/amount guard, content-idempotent create, role matrix
+
+Four correctness gaps found in review of the 2026-12-17 build, fixed as four areas of one
+local commit (`ccf8bfa`, items 1-4) plus a doc-only BACKLOG commit (item 6) and this entry
+(item 5's proof, folded into docs rather than its own commit — nothing to commit for a
+verification step beyond what the migration commit already contains).
+
+**Item 1 — the duplicate-transfer guard had its own race, closed by a new advisory lock.**
+The original build's guard (check-then-create, no lock around the gap) let two confirms for
+TWO DIFFERENT notices/students under the SAME bank reference both pass the check and both
+create a payment — the notice row's own `FOR UPDATE` never serializes them (different rows),
+and the student lock usually doesn't either (usually different students). Fixed with a new
+`paymentReferenceLockKey(schoolId, normalizedReference)` advisory lock (`lock-keys.ts`),
+keyed on the SAME normalized reference the guard's SQL already compares, acquired right
+before the duplicate check and held across it AND the payment creation that follows. Fixed
+lock order, confirm only: notice row (`FOR UPDATE`) → reference lock → student lock →
+receipt-counter lock — lock-keys.ts has the full reasoning and the "no reverse-order deadlock
+risk" argument (nothing else ever acquires this lock).
+
+**Item 2 — confirm's replay branch was a silent audit gap, and didn't check the body.** The
+original build's "same key, already CONFIRMED → replay" branch (a) wrote a second
+`audit_logs` row on every replay (no `SKIP_AUDIT` tagging, unlike `resolvePaymentReplay`'s
+equivalent branch for `createPayment`) and (b) replayed unconditionally on key match alone,
+never checking whether the replay's own `amountKobo` actually matched what was originally
+confirmed — a retry with the SAME key but a DIFFERENT amount would have silently "succeeded"
+as a replay instead of 409ing. Fixed: the branch now loads the original confirmed
+`ledger_entries` row (via the notice's own `ledgerEntryId`, added to the lock-row `SELECT`)
+and compares `amountKobo`; a mismatch throws the same "already used for a different payment"
+409 `resolvePaymentReplay` uses. A genuine replay now also tags `SKIP_AUDIT`.
+
+**Item 3 — notice creation had no double-click protection at all, closed by content matching,
+not a key.** The original build left `createPaymentNotice` with no idempotency mechanism —
+a double-click or retried submit created a second, genuinely duplicate PENDING notice (within
+the 10-notice cap, so not caught by anything). Rather than add a dedicated idempotency key
+(a notice moves no money, so a key would protect nothing a content comparison doesn't already
+cover), `createPaymentNotice` now checks this student's existing PENDING notices for one
+matching `amountKobo`, `transferDate`, and the normalized `bankReference` — a match replays
+(`201` + `Idempotent-Replayed`, no second row) instead of creating one. This check runs BEFORE
+the 10-PENDING cap, so a retry of an already-at-cap notice never 409s against its own cap.
+
+Because `payment_notices.idempotency_key` was never actually the parent's own key — it has
+only ever been CONFIRM's key — it's renamed to `confirm_idempotency_key`
+(migration `20261218075201`, hand-edited after `prisma migrate dev --create-only`: the
+generated diff proposed `DROP COLUMN` + `ADD COLUMN`, since Prisma's diff has no way to infer
+a rename; replaced with `RENAME COLUMN`/`RENAME INDEX`, safe on a non-empty table, which this
+one wasn't at the time but could be in production). The status-shape `CHECK` now also requires
+`confirm_idempotency_key IS NULL` for `PENDING`/`REJECTED` and `IS NOT NULL` for `CONFIRMED`,
+closing the gap where the column could otherwise be set at the wrong time by a future bug.
+
+**Item 4 — role-matrix and tenant-isolation coverage, additive only.** New tests: PARENT and
+STUDENT tokens against all three staff-only routes (`GET .../payment-notices`, confirm,
+reject); TEACHER/SCHOOL_ADMIN/BURSAR tokens against both parent-only routes; a cross-family
+404 on the parent's own `GET` (previously only checked on the `POST`); a Hillcrest-admin list
+containing no Sunrise notices. None of these replace or loosen an existing check (CLAUDE.md
+§8 item 7's "never loosen a negative sweep") — all additive, on top of the single-role checks
+already in each route's own describe block.
+
+**Item 5 — migration proof, run twice (once before the 2026-12-18 restart, once fresh after).**
+`prisma migrate diff --from-migrations ./prisma/migrations --to-schema-datamodel
+./prisma/schema.prisma --shadow-database-url ... --exit-code` against a fresh shadow database
+reports exactly one difference, both times: the long-documented `students_first_name_trgm_idx`/
+`students_last_name_trgm_idx` false positive (pg_trgm indexes, untracked by Prisma's schema
+DSL — recurring in every migration's diff since it was first hit, per this file's own history).
+No difference attributable to this fix round's migration. `prisma migrate deploy` against a
+brand-new, empty database applied all 24 migrations cleanly, exit code 0, ending with "All
+migrations have been successfully applied."
+
+**Mutation-checked** (CLAUDE.md §7 item 8 for item 1's lock; extended to items 2 and 3's
+replay-correctness branches at the user's explicit request this round, since both are exactly
+the kind of subtle-looking-right-but-isn't logic the rule exists for):
+
+| Check | What was removed | Runs mutated | Result | Runs restored | Result |
+|---|---|---|---|---|---|
+| Item 1 — reference lock | the `pg_advisory_xact_lock` acquisition line | 3 | **3/3 failed** (confirm B got `201` instead of `409` — raced past and created a second payment under the same reference) | 4 | **4/4 passed** |
+| Item 2 — replay amount guard + audit tag | the `ledgerEntry` amount comparison AND the `SKIP_AUDIT` tagging (both branches, same root cause) | 3 | **3/3 failed**, both tests every run (amount-mismatch got `201` instead of `409`; audit count was `2` instead of `1`) | 4 | **4/4 passed**, both tests |
+| Item 3 — parent-create content replay | the `pending.find(...)` duplicate-matching call (stubbed to always find nothing) | 3 | **3/3 failed** (second `POST` created a second row, no `Idempotent-Replayed` header) | 4 | **4/4 passed** |
+
+Each mutation was reverted via direct edit and confirmed `git diff`-clean (byte-identical to
+the committed `fees.service.ts`) before the restore runs, per CLAUDE.md §7 item 8's "the check
+itself is not committed, only its result."

@@ -3337,7 +3337,7 @@ is a genuine conflict here (`409`), not a coincidence; the replay comparison che
 `PARENT` only. `assertChildBelongsToCaller` runs first — a real child outside this
 parent's own family, or a real id in a different school, is `404`, identically to a
 nonexistent one. Body: `{ amountKobo, transferDate, bankReference }` — a claim, nothing
-more: no `idempotencyKey` (this writes no ledger entry and changes no balance by
+more: no `idempotencyKey` field (this writes no ledger entry and changes no balance by
 itself — SPEC_V0.10.md §5's own rule).
 
 - `amountKobo`: positive integer, capped at `MAX_PAYMENT_KOBO` (the notice becomes a
@@ -3345,8 +3345,15 @@ itself — SPEC_V0.10.md §5's own rule).
 - `transferDate`: `YYYY-MM-DD`; `400` if it's in the future.
 - `bankReference`: trimmed, 1-200 characters; `400` if blank.
 
-**Response**: `201` with the new `PaymentNoticeRecord` (`status: "PENDING"`). `409` if
-this child already has 10 PENDING notices awaiting a decision (a cap, not a general
+**Response**: `201` with the new `PaymentNoticeRecord` (`status: "PENDING"`). **Idempotent
+by content, not by key** (fix round, 2026-12-19): if this child already has a `PENDING`
+notice with the same `amountKobo`, `transferDate`, and bank reference (compared trimmed/
+whitespace-collapsed/uppercased, same normalization the confirm-side duplicate-transfer
+guard uses), this call replays that existing notice instead of creating a second one —
+`201` + `Idempotent-Replayed: true`, same header contract as `createPayment`/
+`confirmPaymentNotice`. This check runs BEFORE the cap below, so retrying an already-
+at-cap notice never 409s against its own cap. `409` if this child already has 10 PENDING
+notices awaiting a decision and this is not a replay of one of them (a cap, not a general
 rate limit — confirming or rejecting one frees a slot). No `audit_logs` write (a parent
 self-action, same precedent as `/me/homework/:id/complete`'s own un-audited mutation).
 
@@ -3384,13 +3391,17 @@ its `entryDate` is always the notice's own `transferDate` — **never** "today".
 the notice doesn't exist in this school (cross-tenant included).
 
 **One transaction**: `SELECT ... FOR UPDATE` the notice row, then (only once its status
-is confirmed `PENDING` under that lock) the duplicate-transfer guard, then the payment
-itself through the exact same locked, idempotent core `POST .../payments` uses
-(student lock, then receipt-counter lock — `createLockedPaymentEntry`, shared, not
-duplicated), then one `UPDATE` setting `CONFIRMED` + `decidedByUserId` + `decidedAt` +
-`ledgerEntryId`. See `docs/DECISIONS.md` for the lock-ordering writeup and which parts
-of "decided exactly once" the row lock itself guarantees versus which parts are the
-pre-existing student/receipt-counter locks' job.
+is confirmed `PENDING` under that lock) a `paymentReferenceLockKey` advisory lock (fix
+round, 2026-12-19 — closes a race the duplicate-transfer guard alone didn't cover: two
+confirms for two DIFFERENT notices/students under the same reference could otherwise
+both pass the check before either created a payment), then the duplicate-transfer guard
+under that lock, then the payment itself through the exact same locked, idempotent core
+`POST .../payments` uses (student lock, then receipt-counter lock —
+`createLockedPaymentEntry`, shared, not duplicated), then one `UPDATE` setting
+`CONFIRMED` + `decidedByUserId` + `decidedAt` + `ledgerEntryId`. Fixed lock order: notice
+row → reference lock → student lock → receipt-counter lock. See `docs/DECISIONS.md` for
+the full lock-ordering writeup and which parts of "decided exactly once"/"no duplicate
+transfer" each lock guarantees.
 
 **Duplicate-transfer guard**: `409` ("A payment with this bank reference already
 exists (receipt #N).") if an **active** (unreversed) `BANK_TRANSFER` `PAYMENT` already
@@ -3403,16 +3414,21 @@ itself has **no** equivalent check (`docs/BACKLOG.md`).
 **Response**: `201` with the updated `PaymentNoticeStaffRecord`. **Idempotency**:
 `idempotencyKey` is **required**. A retry with the **same** key against an
 already-`CONFIRMED` notice replays (`201` + `Idempotent-Replayed: true`, no second
-payment). Anything else about an already-decided notice — `REJECTED`, or `CONFIRMED`
-with a different or absent key — is `409` ("This payment notice has already been
-confirmed/rejected."). A key already used by an **unrelated** payment (a different
-notice, or a plain `POST .../payments` call) is `409` ("This idempotency key was
-already used for a different payment.") and leaves the notice `PENDING` — the whole
+payment) **only if `amountKobo` also matches** what was originally confirmed (fix round,
+2026-12-19) — the same key with a **different** `amountKobo` is `409` ("This idempotency
+key was already used for a different payment."), same contract as `createPayment`'s own
+body comparison on replay. Anything else about an already-decided notice — `REJECTED`,
+or `CONFIRMED` with a different or absent key — is `409` ("This payment notice has
+already been confirmed/rejected."). A key already used by an **unrelated** payment (a
+different notice, or a plain `POST .../payments` call) is `409` ("This idempotency key
+was already used for a different payment.") and leaves the notice `PENDING` — the whole
 transaction rolls back, so a failed confirm attempt never partially confirms anything.
 A key already used to confirm a **different** notice specifically is `409`
 ("...used to confirm a different payment notice.") via `payment_notices`' own partial
-unique index on `(school_id, idempotency_key)` — a second, independent layer behind
-the `ledgerEntry` check, same two-layer shape as `POST .../payments`'s own.
+unique index on `(school_id, confirm_idempotency_key)` — a second, independent layer
+behind the `ledgerEntry` check, same two-layer shape as `POST .../payments`'s own. A
+genuine replay writes no second `audit_logs` row (fix round, 2026-12-19 — this was
+previously missed).
 
 ### `POST /fees/payment-notices/:id/reject` (v0.10 step 3c, SPEC_V0.10.md §4/§5)
 
