@@ -10016,3 +10016,207 @@ dependent-refund guard (not a full-suite run — see the 2026-12-16 entry above)
 seed 7's first attempt; it passed clean on immediate retry and has not recurred since. Left here
 unexplained rather than guessed at — not reproduced, not investigated further, out of this
 round's scope.
+
+## 2026-12-17 — v0.10 step 3c: payment notices — lock ordering, DB-vs-lock guarantees, status codes
+
+New `payment_notices` table (`PaymentNoticeStatus`: PENDING/CONFIRMED/REJECTED), its own
+status-shape `CHECK`, a partial unique index on `(school_id, idempotency_key)`, and a
+`BEFORE UPDATE` guard trigger rejecting any write to an already-decided row
+(`payment_notices_no_redecision_trg`, migration `20261217090759`). `POST /me/children/:id/
+fees/payment-notices` (PARENT) + its own `GET`; `GET /fees/payment-notices?status=` +
+`POST .../confirm` / `.../reject` (Bursar/Admin/Proprietor).
+
+**Lock ordering — notice row, then student, then receipt-counter.** Confirm takes a
+`SELECT ... FOR UPDATE` on the notice row FIRST, then (only once status is confirmed
+PENDING under that lock) calls the exact same `createLockedPaymentEntry` core
+`createPayment` uses, which takes the student lock and then the receipt-counter lock — the
+SAME order `lock-keys.ts` already documents for every other ledger write, now with the
+notice row lock added in FRONT of it, never after. Reject takes none of this: no
+transaction, no advisory lock, just one conditional `UPDATE ... WHERE status = 'PENDING'`.
+
+**Which guarantee is the DB's and which is the lock's, made explicit (user's own framing,
+plan item 1).** "A notice is decided at most once" is guaranteed ENTIRELY by Postgres's own
+row-level locking — confirm's `FOR UPDATE` and reject's conditional `UPDATE` both contend
+for the SAME row, so whichever commits first makes the other's re-evaluated `WHERE`/status
+check see a no-longer-PENDING row, no advisory lock needed for this specific invariant. The
+pre-existing student advisory lock (reused via `createLockedPaymentEntry`) remains necessary
+only for the SEPARATE, already-proven invariant it always protected: gap-free receipt
+numbering. The two invariants don't share a mechanism; they happen to compose cleanly
+because the notice lock is acquired and released strictly around the student lock's own
+acquisition, never nested the other way.
+
+**Mutation-checked, both failure modes instrumented, not assumed** (CLAUDE.md §7 item 8).
+Removing the notice row's `FOR UPDATE` clause: confirm-vs-reject failed 3/3 runs (the second
+request raced past the removed lock, read stale PENDING, and its own unconditional final
+`UPDATE` by id then hit the `no_redecision` trigger mid-transaction — a raw 500, not a clean
+409); confirm-vs-confirm failed 3/3 runs too, but via a DIFFERENT, easy-to-miss path: the
+pre-existing student lock and the duplicate-transfer guard (below) still happened to produce
+a 409 for the second request, just via the WRONG branch (the duplicate-transfer guard's
+message, not "already been confirmed") — the committed test asserts the specific message, not
+just "409", because a bare status-code assertion passed under the mutation for the wrong
+reason on the first attempt (see the test file's own comment on this). Restored: 4/4 runs,
+4/4 passed; `git diff` confirmed byte-identical to the committed feature.
+
+**Idempotency key lives on `payment_notices` itself, not just inherited from the created
+`ledgerEntry`** (plan item 2). [Column renamed `idempotency_key` → `confirm_idempotency_key`
+in the 2026-12-19 fix round below — it was never the parent's own key, only CONFIRM's.]
+Storing it directly, with its own partial unique index, gives
+two independent things: (a) a cheap, single-row comparison to detect "retry with the SAME key
+against an already-CONFIRMED notice" (replay) without a join, and (b) a second guarantee
+layer — a key already used to confirm a DIFFERENT notice collides on `payment_notices`' own
+index (`P2002`) even in the (currently unreachable, but not assumed away) case where it
+somehow never reached the `ledgerEntry` check. REJECTED notices never get a key (reject's DTO
+has none) — the column stays `null` forever on that branch, which is fine: nothing ever
+retries a reject.
+
+**Duplicate-transfer guard: reference normalized, not stored normalized.** `bankReference`
+is stored exactly as the parent typed it (trimmed only); the guard's SQL comparison applies
+the SAME normalization (trim, collapse internal whitespace, uppercase) to both the stored
+`reference` column and the incoming value, in SQL, so the stored data itself never needs a
+second "normalized" column. `createPayment` has no equivalent check at all — flagged in
+`docs/BACKLOG.md`, not fixed here (out of this step's scope; a plain desk payment has no
+notice to cross-check against).
+
+**Status codes.** `confirm` is `201` always (replay included, `Idempotent-Replayed: true`
+header on replay) — same contract as `createPayment`/`createRefund`, because it DOES create
+a new row (a `PAYMENT`). `reject` is `200` (`@HttpCode(HttpStatus.OK)`) — it mutates an
+existing row and creates nothing, same convention as `/me/homework/:id/complete` and
+`evaluations/:id/publish`. `createPaymentNotice` (the parent's own `POST`) is the POST
+default `201` — it does create a new row (the notice itself), just not a ledger entry.
+
+## 2026-12-19 — v0.10 step 3c fix round: reference lock, replay/amount guard, content-idempotent create, role matrix
+
+Four correctness gaps found in review of the 2026-12-17 build, fixed as four areas of one
+local commit (`ccf8bfa`, items 1-4) plus a doc-only BACKLOG commit (item 6) and this entry
+(item 5's proof, folded into docs rather than its own commit — nothing to commit for a
+verification step beyond what the migration commit already contains).
+
+**Item 1 — the duplicate-transfer guard had its own race, closed by a new advisory lock.**
+The original build's guard (check-then-create, no lock around the gap) let two confirms for
+TWO DIFFERENT notices/students under the SAME bank reference both pass the check and both
+create a payment — the notice row's own `FOR UPDATE` never serializes them (different rows),
+and the student lock usually doesn't either (usually different students). Fixed with a new
+`paymentReferenceLockKey(schoolId, normalizedReference)` advisory lock (`lock-keys.ts`),
+keyed on the SAME normalized reference the guard's SQL already compares, acquired right
+before the duplicate check and held across it AND the payment creation that follows. Fixed
+lock order, confirm only: notice row (`FOR UPDATE`) → reference lock → student lock →
+receipt-counter lock — lock-keys.ts has the full reasoning and the "no reverse-order deadlock
+risk" argument (nothing else ever acquires this lock).
+
+**Item 2 — confirm's replay branch was a silent audit gap, and didn't check the body.** The
+original build's "same key, already CONFIRMED → replay" branch (a) wrote a second
+`audit_logs` row on every replay (no `SKIP_AUDIT` tagging, unlike `resolvePaymentReplay`'s
+equivalent branch for `createPayment`) and (b) replayed unconditionally on key match alone,
+never checking whether the replay's own `amountKobo` actually matched what was originally
+confirmed — a retry with the SAME key but a DIFFERENT amount would have silently "succeeded"
+as a replay instead of 409ing. Fixed: the branch now loads the original confirmed
+`ledger_entries` row (via the notice's own `ledgerEntryId`, added to the lock-row `SELECT`)
+and compares `amountKobo`; a mismatch throws the same "already used for a different payment"
+409 `resolvePaymentReplay` uses. A genuine replay now also tags `SKIP_AUDIT`.
+
+**Item 3 — notice creation had no double-click protection at all, closed by content matching,
+not a key.** The original build left `createPaymentNotice` with no idempotency mechanism —
+a double-click or retried submit created a second, genuinely duplicate PENDING notice (within
+the 10-notice cap, so not caught by anything). Rather than add a dedicated idempotency key
+(a notice moves no money, so a key would protect nothing a content comparison doesn't already
+cover), `createPaymentNotice` now checks this student's existing PENDING notices for one
+matching `amountKobo`, `transferDate`, and the normalized `bankReference` — a match replays
+(`201` + `Idempotent-Replayed`, no second row) instead of creating one. This check runs BEFORE
+the 10-PENDING cap, so a retry of an already-at-cap notice never 409s against its own cap.
+
+Because `payment_notices.idempotency_key` was never actually the parent's own key — it has
+only ever been CONFIRM's key — it's renamed to `confirm_idempotency_key`
+(migration `20261218075201`, hand-edited after `prisma migrate dev --create-only`: the
+generated diff proposed `DROP COLUMN` + `ADD COLUMN`, since Prisma's diff has no way to infer
+a rename; replaced with `RENAME COLUMN`/`RENAME INDEX`, safe on a non-empty table, which this
+one wasn't at the time but could be in production). The status-shape `CHECK` now also requires
+`confirm_idempotency_key IS NULL` for `PENDING`/`REJECTED` and `IS NOT NULL` for `CONFIRMED`,
+closing the gap where the column could otherwise be set at the wrong time by a future bug.
+
+**Item 4 — role-matrix and tenant-isolation coverage, additive only.** New tests: PARENT and
+STUDENT tokens against all three staff-only routes (`GET .../payment-notices`, confirm,
+reject); TEACHER/SCHOOL_ADMIN/BURSAR tokens against both parent-only routes; a cross-family
+404 on the parent's own `GET` (previously only checked on the `POST`); a Hillcrest-admin list
+containing no Sunrise notices (tightened to a bidirectional, non-vacuous check in a second
+review pass the same day — see the later entry below). None of these replace or loosen an
+existing check (this step's own build plan: "never loosen the negative sweep") — all
+additive, on top of the single-role checks already in each route's own describe block.
+
+**Item 5 — migration proof, run twice (once before the 2026-12-18 restart, once fresh after).**
+`prisma migrate diff --from-migrations ./prisma/migrations --to-schema-datamodel
+./prisma/schema.prisma --shadow-database-url ... --exit-code` against a fresh shadow database
+reports exactly one difference, both times: the long-documented `students_first_name_trgm_idx`/
+`students_last_name_trgm_idx` false positive (pg_trgm indexes, untracked by Prisma's schema
+DSL — recurring in every migration's diff since it was first hit, per this file's own history).
+No difference attributable to this fix round's migration. `prisma migrate deploy` against a
+brand-new, empty database applied all 24 migrations cleanly, exit code 0, ending with "All
+migrations have been successfully applied."
+
+**Mutation-checked** (CLAUDE.md §7 item 8 for item 1's lock; extended to items 2 and 3's
+replay-correctness branches at the user's explicit request this round, since both are exactly
+the kind of subtle-looking-right-but-isn't logic the rule exists for):
+
+| Check | What was removed | Runs mutated | Result | Runs restored | Result |
+|---|---|---|---|---|---|
+| Item 1 — reference lock | the `pg_advisory_xact_lock` acquisition line | 3 | **3/3 failed** (confirm B got `201` instead of `409` — raced past and created a second payment under the same reference) | 4 | **4/4 passed** |
+| Item 2 — replay amount guard + audit tag | the `ledgerEntry` amount comparison AND the `SKIP_AUDIT` tagging (both branches, same root cause) | 3 | **3/3 failed**, both tests every run (amount-mismatch got `201` instead of `409`; audit count was `2` instead of `1`) | 4 | **4/4 passed**, both tests |
+| Item 3 — parent-create content replay | the `pending.find(...)` duplicate-matching call (stubbed to always find nothing) | 3 | **3/3 failed** (second `POST` created a second row, no `Idempotent-Replayed` header) | 4 | **4/4 passed** |
+
+Each mutation was reverted via direct edit and confirmed `git diff`-clean (byte-identical to
+the committed `fees.service.ts`) before the restore runs, per CLAUDE.md §7 item 8's "the check
+itself is not committed, only its result."
+
+## 2026-12-19 — v0.10 step 3c, second review pass: migration-id typo, two vacuous-check fixes, one gap flagged
+
+A second review of the fix round immediately above, same day. Four small corrections, no
+behavior change beyond the two test fixes:
+
+1. **Comment typo**: `schema.prisma` and `fees.service.ts` referenced the new migration as
+   `20261218000000` in prose comments — the actual directory/migration id is
+   `20261218075201`. Fixed both comments; the migration itself was always correct (the typo
+   was comment-only, never in code that runs or in the migration's own filename).
+
+2. **The 10-PENDING cap test never proved content-replay runs BEFORE the cap.** The fix
+   round above added the replay check and asserted (in prose, in DECISIONS.md and API.md)
+   that it runs before the cap so a retry of an at-cap notice never 409s — but no test
+   actually exercised a child already AT the cap retrying one of their own 10. Added: fill
+   a child to exactly 10 PENDING, then re-send the exact same amount/transferDate/reference
+   as one of those 10 — `201` + `Idempotent-Replayed`, not `409`, and the PENDING count stays
+   at 10 (not 11).
+
+3. **The Hillcrest tenant-isolation test was vacuous.** The version committed in the fix
+   round above only ever created a SUNRISE notice and asserted Hillcrest's list didn't
+   contain it — which would pass identically if Hillcrest's list were simply empty (e.g.
+   tenant filtering silently broken AND nothing on that side to filter would both produce
+   the same green test). Rewritten to create a REAL Hillcrest notice too (direct `prisma`
+   insert against the existing seeded Hillcrest admin and `hillcrestStudentId` — no new
+   login needed) and assert both directions: it appears in Hillcrest's own list and never
+   Sunrise's; a Sunrise notice appears in Sunrise's list and never Hillcrest's. The test
+   file's `afterAll` payment-notice cleanup now also covers `hillcrestStudentId` (its own
+   `onDelete: Restrict` on `student_id` would otherwise block `student.deleteMany`).
+
+4. **Two gaps flagged, not fixed** (`docs/BACKLOG.md` has the durable notes):
+   - `createPaymentNotice`'s own student-lock-protected "count PENDING, then insert" pair
+     (the double-click race the lock exists to prevent) has no deterministic,
+     mutation-checked test — unlike every lock in `confirmPaymentNotice`, it has no test
+     seam to pause it mid-transaction. A real race window exists but is only provable today
+     via genuine concurrency (`Promise.all`), which this codebase's own precedent (e.g.
+     `payments.e2e-spec.ts`'s timing-based concurrency tests) treats as weaker evidence than
+     a deterministic seam.
+   - The duplicate-transfer guard's normalization runs in TWO places that could, in
+     principle, disagree: JS's `/\s+/g` (used for the comparison value, and for
+     `createPaymentNotice`'s own content-replay match) and Postgres's
+     `regexp_replace(reference, '\s+', '', 'g')` (used on the stored column). Both are
+     documented to mean "collapse whitespace," but `\s` in JavaScript's regex engine is
+     Unicode-aware (matches `U+00A0` NBSP and other Unicode space separators); Postgres's
+     ARE regex engine's `\s` is locale-dependent and may not treat `U+00A0` as whitespace
+     under every locale. A bank reference containing an NBSP (plausible if ever pasted from
+     a formatted statement/PDF) could normalize differently on the two sides, letting a
+     genuine duplicate through the guard. Not reproduced or fixed here — flagged for
+     whoever next touches this guard to verify the server's actual locale behavior.
+
+Also fixes two in-text errors in the entry immediately above: the "never loosen a negative
+sweep" rule it cited is this step's own build plan, not CLAUDE.md §8 item 7 (which is about
+where scratch diffs live, unrelated); and the `payment_notices.idempotency_key` → `confirm_
+idempotency_key` rename is now pointed to from the 2026-12-17 entry above that one, where the
+column was first introduced under its original (misleading) name.

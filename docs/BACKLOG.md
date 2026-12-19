@@ -8,11 +8,64 @@
   non-simple response headers from cross-origin JS by default otherwise. Not needed today: the
   web app is served same-origin.
 
-- v0.10 step 3b (plan review, open question 6): `createPayment` and `createRefund` now each
-  hand-roll the identical "student lock → idempotency pre-check → receipt-counter lock → insert"
-  sequence independently, not a shared helper — two instances of the same shape was judged not
-  enough to justify the abstraction yet. Revisit extracting a shared locked-money-movement helper
-  if/when a THIRD such method (payment, refund, and one more) is ever added.
+- v0.10 step 3c — `confirmPaymentNotice` 409s if an active (unreversed) `BANK_TRANSFER`
+  `PAYMENT` already exists under the same normalized bank reference (the duplicate-transfer
+  guard, SPEC_V0.10.md §4/§5). `createPayment` (`POST /fees/students/:id/payments`) has **no**
+  equivalent check — a Bursar recording a desk payment with a bank reference typed by hand
+  could create a genuine duplicate that the notice flow would have caught. Not fixed here: a
+  plain `POST .../payments` call has no notice to cross-check against, and this asymmetry was
+  explicit in the 3c build plan, not an oversight. If this becomes a real problem, the same
+  guard (same normalization, same "active payments only" scope) could be added there too.
+
+- v0.10 step 3b (plan review, open question 6) — **CLOSED, v0.10 step 3c**: `createPayment`'s
+  hand-rolled "student lock → idempotency pre-check → receipt-counter lock → insert" sequence
+  has a second caller now (`confirmPaymentNotice`), the trigger condition this note itself set.
+  Extracted into a shared helper (`createLockedPaymentEntry`, its own commit, no behavior change)
+  before any step 3c feature work began — see `docs/DECISIONS.md`, step 3c. `createRefund`
+  deliberately stays on its own separate, un-extracted sequence: its shape genuinely differs (a
+  FIFO credit check sits between the idempotency pre-check and the receipt-counter lock, and it
+  writes `last_refund_number`, not `last_number`) and it has no third caller of its own —
+  extracting a shared helper now would be premature, not a fix for a real duplication.
+
+- v0.10 step 3c fix round (2026-12-18, review item 6) — `payment_notices` has no delete endpoint
+  today, but nothing stops a FUTURE one (or a direct DB operation) from deleting a decided
+  (`CONFIRMED`/`REJECTED`) row: the `payment_notices_no_redecision_trg` guard trigger (migration
+  `20261217090759`) only fires `BEFORE UPDATE`, never `BEFORE DELETE`. Deleting a `CONFIRMED`
+  notice would silently erase the audit trail linking a parent's original claim to the
+  `ledger_entries` row it became (the FK itself survives — `ledgerEntryId`'s `onDelete: Restrict`
+  only protects the `ledger_entries` row from deletion while a notice still points to it, not the
+  reverse). If a delete/archive feature is ever added here, it should reject deleting any
+  non-`PENDING` row, or soft-delete instead.
+
+- v0.10 step 3c fix round (2026-12-18, review item 6) — the duplicate-transfer guard's query
+  (`confirmPaymentNotice`) filters `ledger_entries` on
+  `UPPER(regexp_replace(reference, '\s+', '', 'g'))`, an expression with no matching index —
+  every confirm runs a sequential scan over this school's `ledger_entries` (filtered first by
+  `school_id`/`type`/`method`, so it's bounded by one school's `BANK_TRANSFER` payment volume,
+  not the whole table). Fine at today's volume; if it becomes measurable, add a functional/
+  expression index on exactly that expression.
+
+- v0.10 step 3c, second review pass (2026-12-19) — `createPaymentNotice`'s own student-lock-
+  protected "count this child's PENDING notices, then insert" pair (the double-click race the
+  lock exists to prevent) has no deterministic, mutation-checked test. Every lock in
+  `confirmPaymentNotice` has a static test-hook seam (`testHookAfterNoticeLockAcquired`,
+  `testHookAfterDuplicateTransferCheck`) letting a test pause it mid-transaction and prove the
+  lock is load-bearing; `createPaymentNotice` has no such seam, so this race is only provable
+  via genuine concurrency (`Promise.all`), which this codebase's own precedent treats as
+  weaker evidence than a deterministic seam. If this lock is ever suspected of regressing, add
+  a seam (same shape as the two above) before trusting a timing-based test alone.
+
+- v0.10 step 3c, second review pass (2026-12-19) — the duplicate-transfer guard's
+  normalization runs in two places that could disagree: JS's `/\s+/g` (the comparison value,
+  and `createPaymentNotice`'s own content-replay match) versus Postgres's
+  `regexp_replace(reference, '\s+', '', 'g')` (the stored column, `confirmPaymentNotice`).
+  JavaScript's `\s` is Unicode-aware and matches `U+00A0` (NBSP) and other Unicode space
+  separators; Postgres's ARE regex engine's `\s` is locale-dependent and may not treat `U+00A0`
+  as whitespace under every locale. A bank reference containing an NBSP (plausible if ever
+  pasted from a formatted bank statement or PDF) could normalize differently on the two sides,
+  letting a genuine duplicate transfer through the guard undetected. Not reproduced — verify
+  the server's actual locale behavior before relying on this guard for a reference known to
+  contain non-ASCII whitespace.
 
 - v0.10 step 3b fix round 2 (2026-12-16): the dependent-refund guard's soundness (DECISIONS.md,
   2026-12-16) depends on every active adjustment staying `<= ` its term's charge, and that
@@ -60,12 +113,12 @@
     already-tracked 2026-12-12 unexplained-401-under-load class — unrelated to either cause
     above.
   - **Fix applied**: CLAUDE.md §7 item 12 extended with a swap-usage gate (<50%, else stop and
-    tell the user to restart the Mac). **Still not fully resolved as a recurrence risk** — next
-    step (deferred, not yet run) is two clean full runs under good conditions (AC power, swap
-    <50%, only VS Code + Docker open), then one `--detectOpenHandles` run, and if it still
-    stalls under those conditions, the same suite on `main` (`0b19c42`) under identical
-    conditions to establish a baseline before suspecting this round's code. No `--forceExit`
-    anywhere — would hide a real leak if one exists.
+    tell the user to restart the Mac). **Resolved by observation, not by the originally-planned
+    local runs**: PR #3's CI run (the full-suite proof going forward, per standing instruction)
+    came back green on the first try. The deferred "two clean local full runs, then
+    `--detectOpenHandles`, then a `main`-baseline comparison if it still stalls" plan is
+    cancelled — local full-suite runs are no longer how this gets proved; CI is. No `--forceExit`
+    was ever added anywhere.
   - Unrelated, unexplained: during this round's earlier 11-seed re-verification sweep (not a
     full-suite run), a single 201ms-duration failure occurred in `payments-property.e2e-
     spec.ts`'s first, unmodified test, on seed 7's first attempt — passed clean on immediate

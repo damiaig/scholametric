@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, ParseUUIDPipe, Patch, Post, Query, Res } from "@nestjs/common";
+import { Body, Controller, Get, HttpCode, HttpStatus, Param, ParseUUIDPipe, Patch, Post, Query, Res } from "@nestjs/common";
 import type { Response } from "express";
 import { UserRole } from "@prisma/client";
 import { Roles } from "../common/decorators/roles.decorator";
@@ -16,6 +16,9 @@ import { CreateAdjustmentDto } from "./dto/create-adjustment.dto";
 import { CreatePaymentDto } from "./dto/create-payment.dto";
 import { CreateRefundDto } from "./dto/create-refund.dto";
 import { ReverseEntryDto } from "./dto/reverse-entry.dto";
+import { ListPaymentNoticesQueryDto } from "./dto/list-payment-notices-query.dto";
+import { ConfirmPaymentNoticeDto } from "./dto/confirm-payment-notice.dto";
+import { RejectPaymentNoticeDto } from "./dto/reject-payment-notice.dto";
 
 // v0.10 step 1/2 (SPEC_V0.10.md §5/§6) — the role matrix for everything
 // built so far: PROPRIETOR/SCHOOL_ADMIN write schedules AND adjustments;
@@ -160,5 +163,44 @@ export class FeesController {
   @Post("entries/:id/reversal")
   reverseEntry(@Param("id", ParseUUIDPipe) id: string, @Body() dto: ReverseEntryDto, @CurrentUser() user: AuthenticatedUser) {
     return this.feesService.reverseEntry(id, dto, user);
+  }
+
+  // v0.10 step 3c (SPEC_V0.10.md §5/§6) — the decision queue: confirm or
+  // reject a payment notice are Bursar/Admin/Proprietor, same as
+  // createPayment, unlike refunds/reversals/adjustments above.
+  @Roles(UserRole.PROPRIETOR, UserRole.SCHOOL_ADMIN, UserRole.BURSAR)
+  @Get("payment-notices")
+  listPaymentNotices(@Query() query: ListPaymentNoticesQueryDto) {
+    return this.feesService.listPaymentNotices(query);
+  }
+
+  // Same 201-always + Idempotent-Replayed header contract as createPayment
+  // above, same reasoning (review round 3's AuditInterceptor-ordering fix
+  // applies identically here).
+  @Roles(UserRole.PROPRIETOR, UserRole.SCHOOL_ADMIN, UserRole.BURSAR)
+  @Audit("paymentNotice", "confirm")
+  @Post("payment-notices/:id/confirm")
+  async confirmPaymentNotice(
+    @Param("id", ParseUUIDPipe) id: string,
+    @Body() dto: ConfirmPaymentNoticeDto,
+    @CurrentUser() user: AuthenticatedUser,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const { record, replayed } = await this.feesService.confirmPaymentNotice(id, dto, user);
+    if (replayed) {
+      res.setHeader("Idempotent-Replayed", "true");
+    }
+    return record;
+  }
+
+  // An action on an existing row, no new resource created — 200, not the
+  // POST default 201 (same convention as /me/homework/:id/complete and
+  // evaluations/:id/publish elsewhere in this codebase).
+  @Roles(UserRole.PROPRIETOR, UserRole.SCHOOL_ADMIN, UserRole.BURSAR)
+  @Audit("paymentNotice", "reject")
+  @Post("payment-notices/:id/reject")
+  @HttpCode(HttpStatus.OK)
+  rejectPaymentNotice(@Param("id", ParseUUIDPipe) id: string, @Body() dto: RejectPaymentNoticeDto, @CurrentUser() user: AuthenticatedUser) {
+    return this.feesService.rejectPaymentNotice(id, dto, user);
   }
 }

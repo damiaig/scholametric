@@ -258,3 +258,70 @@ export interface LedgerBalance {
   creditKobo: number;
   perTerm: TermBreakdown[];
 }
+
+// v0.10 step 3c (SPEC_V0.10.md §4/§5/§6) — a parent's claim ("I have
+// paid"), reviewed by staff into a real PAYMENT or rejected. Never
+// changes a balance by itself (SPEC_V0.10.md §5's own rule).
+export type PaymentNoticeStatus = "PENDING" | "CONFIRMED" | "REJECTED";
+
+// POST /me/children/:id/fees/payment-notices — the claimed amount is
+// capped the same way a real payment is (it becomes one, once
+// confirmed), not a separate, looser ceiling.
+export const createPaymentNoticeSchema = z.object({
+  amountKobo: z.number().int().positive().max(MAX_PAYMENT_KOBO, "Amount is too large"),
+  transferDate: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, "transferDate must be YYYY-MM-DD"),
+  bankReference: z.string().trim().min(1, "A bank reference is required").max(200, "Reference cannot exceed 200 characters"),
+});
+export type CreatePaymentNoticeInput = z.infer<typeof createPaymentNoticeSchema>;
+
+// POST /fees/payment-notices/:id/confirm — amountKobo is the amount the
+// Bursar reads off the bank statement, which may differ from the
+// parent's claim (SPEC_V0.10.md §4: "both numbers stay on record").
+// method is always BANK_TRANSFER and entryDate is always the notice's
+// own transferDate — neither is a field here, both are fixed by the
+// notice itself. idempotencyKey is required, same reasoning as
+// createPaymentSchema's.
+export const confirmPaymentNoticeSchema = z.object({
+  amountKobo: z.number().int().positive().max(MAX_PAYMENT_KOBO, "Amount is too large"),
+  idempotencyKey: z.string().uuid(),
+});
+export type ConfirmPaymentNoticeInput = z.infer<typeof confirmPaymentNoticeSchema>;
+
+export const rejectPaymentNoticeSchema = z.object({
+  reason: z.string().trim().min(1, "A reason is required").max(500, "Reason cannot exceed 500 characters"),
+});
+export type RejectPaymentNoticeInput = z.infer<typeof rejectPaymentNoticeSchema>;
+
+// Returned to the sending PARENT (own-notices list and the create
+// response) — deliberately omits who decided it and the resulting
+// ledgerEntryId, per SPEC_V0.10.md §5's parent view: status, reason (if
+// rejected), and receiptNumber (if confirmed) are all a parent needs.
+export interface PaymentNoticeRecord {
+  id: string;
+  studentId: string;
+  amountKobo: number;
+  transferDate: string;
+  bankReference: string;
+  status: PaymentNoticeStatus;
+  reason: string | null;
+  receiptNumber: number | null;
+  createdAt: string;
+}
+
+// Returned to STAFF (the list and the confirm/reject response) — the
+// full row, plus the student identification a Bursar's queue needs
+// (name/admission number/class) without a separate lookup.
+export interface PaymentNoticeStaffRecord extends PaymentNoticeRecord {
+  sentByUserId: string;
+  decidedByUserId: string | null;
+  decidedAt: string | null;
+  ledgerEntryId: string | null;
+  student: {
+    firstName: string;
+    lastName: string;
+    admissionNumber: string;
+    classArmLabel: string | null;
+  };
+}

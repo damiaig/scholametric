@@ -24,6 +24,11 @@ import type { CommitFileDto } from "../homework/dto/commit-file.dto";
 import type { DownloadUrlResult } from "../storage/storage.service";
 import { LessonService } from "../lessons/lesson.service";
 import type { StudentLessonListResponse } from "@scholametric/shared";
+import { FeesService } from "../fees/fees.service";
+import type { CreatePaymentNoticeDto } from "../fees/dto/create-payment-notice.dto";
+import type { PaginationQueryDto } from "../common/pagination/pagination-query.dto";
+import type { Paginated } from "../common/pagination/paginate";
+import type { PaymentNoticeRecord } from "@scholametric/shared";
 
 export interface MyClassTeacherOfEntry {
   classArmId: string;
@@ -114,6 +119,7 @@ export class MeService {
     private readonly calendarService: CalendarService,
     private readonly homeworkService: HomeworkService,
     private readonly lessonService: LessonService,
+    private readonly feesService: FeesService,
   ) {}
 
   // The identity-resolution seam every /me/* STUDENT endpoint below goes
@@ -501,6 +507,25 @@ export class MeService {
     await this.assertChildBelongsToCaller(userId, childId);
     const classArmId = await this.resolveStudentCurrentClassArmId(childId);
     return this.homeworkService.getAttachmentDownloadUrlForStudent(homeworkId, attachmentId, classArmId);
+  }
+
+  // v0.10 step 3c (SPEC_V0.10.md §4/§5/§6) — same reuse shape as every
+  // other getChild*/sendChild* method above: assertChildBelongsToCaller
+  // runs FIRST, then delegates to FeesService with childId already
+  // proven to belong to this caller's own family (never a request
+  // field FeesService itself re-validates).
+  async createChildPaymentNotice(
+    user: AuthenticatedUser,
+    childId: string,
+    dto: CreatePaymentNoticeDto,
+  ): Promise<{ record: PaymentNoticeRecord; replayed: boolean }> {
+    await this.assertChildBelongsToCaller(user.userId, childId);
+    return this.feesService.createPaymentNotice(childId, dto, user);
+  }
+
+  async listChildPaymentNotices(userId: string, childId: string, query: PaginationQueryDto): Promise<Paginated<PaymentNoticeRecord>> {
+    await this.assertChildBelongsToCaller(userId, childId);
+    return this.feesService.listPaymentNoticesForStudent(childId, query);
   }
 
   // Reuses the same class-teacher/subject-teacher join shape as

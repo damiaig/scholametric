@@ -1,4 +1,5 @@
-import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, ParseUUIDPipe, Post, Query } from "@nestjs/common";
+import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, ParseUUIDPipe, Post, Query, Res } from "@nestjs/common";
+import type { Response } from "express";
 import { UserRole } from "@prisma/client";
 import { Roles } from "../common/decorators/roles.decorator";
 import { CurrentUser } from "../common/decorators/current-user.decorator";
@@ -10,6 +11,8 @@ import { GetTimetableRangeDto } from "../calendar/dto/get-timetable-range.dto";
 import { MarkHomeworkDoneDto } from "../homework/dto/mark-homework-done.dto";
 import { RequestUploadUrlDto } from "../homework/dto/request-upload-url.dto";
 import { CommitFileDto } from "../homework/dto/commit-file.dto";
+import { CreatePaymentNoticeDto } from "../fees/dto/create-payment-notice.dto";
+import { PaginationQueryDto } from "../common/pagination/pagination-query.dto";
 import { MeService } from "./me.service";
 
 // No @Roles() at the class level — every authenticated role may ask
@@ -269,5 +272,39 @@ export class MeController {
     @Param("attachmentId", ParseUUIDPipe) attachmentId: string,
   ) {
     return this.meService.getChildHomeworkAttachmentDownloadUrl(user.userId, childId, id, attachmentId);
+  }
+
+  // v0.10 step 3c (SPEC_V0.10.md §4/§5/§6) — "I have paid," for the
+  // caller's own child only (assertChildBelongsToCaller, inside
+  // MeService.createChildPaymentNotice, runs before anything else).
+  //
+  // Fix round item 3 — a double-click/retry with the SAME content
+  // (amount, transferDate, normalized bankReference) against an
+  // existing PENDING notice replays it instead of creating a second row;
+  // same 201-always + Idempotent-Replayed header contract as
+  // createPayment/confirmPaymentNotice elsewhere in this module.
+  @Roles(UserRole.PARENT)
+  @Post("children/:childId/fees/payment-notices")
+  async createChildPaymentNotice(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param("childId", ParseUUIDPipe) childId: string,
+    @Body() dto: CreatePaymentNoticeDto,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const { record, replayed } = await this.meService.createChildPaymentNotice(user, childId, dto);
+    if (replayed) {
+      res.setHeader("Idempotent-Replayed", "true");
+    }
+    return record;
+  }
+
+  @Roles(UserRole.PARENT)
+  @Get("children/:childId/fees/payment-notices")
+  childPaymentNotices(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param("childId", ParseUUIDPipe) childId: string,
+    @Query() query: PaginationQueryDto,
+  ) {
+    return this.meService.listChildPaymentNotices(user.userId, childId, query);
   }
 }
