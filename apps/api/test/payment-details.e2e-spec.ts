@@ -189,6 +189,19 @@ describe("School payment details (e2e) — SPEC_V0.10.md §4/§5/§6, v0.10 step
       expect(badCharset.status).toBe(400);
     });
 
+    it("400s an accountNumber that passes the charset/length check but has fewer than 6 alphanumeric characters", async () => {
+      // Fix round, 2026-12-20: "------" and "- - - - -" are both 6-9
+      // chars of only [A-Za-z0-9 -], so they satisfied the original
+      // regex, but contain zero actual digits/letters.
+      for (const accountNumber of ["------", "- - - - -"]) {
+        const response = await request(app.getHttpServer())
+          .post("/api/v1/fees/payment-details")
+          .set(auth(sunriseAdminToken))
+          .send({ label: freshLabel("X"), bankName: "GTBank", accountName: "Sunrise", accountNumber });
+        expect(response.status).toBe(400);
+      }
+    });
+
     it("400s instructions over 1000 characters", async () => {
       const response = await request(app.getHttpServer())
         .post("/api/v1/fees/payment-details")
@@ -417,6 +430,34 @@ describe("School payment details (e2e) — SPEC_V0.10.md §4/§5/§6, v0.10 step
         expect(response.status).toBe(403);
       }
     });
+
+    it("two history rows with the SAME supersededAt break the tie by id desc (fix round, 2026-12-20)", async () => {
+      // The PATCH flow can never itself produce two history rows with an
+      // identical supersededAt (each PATCH re-reads `new Date()` under its
+      // own lock), so to exercise the id-desc tiebreak at all we have to
+      // insert two tied rows directly — INSERT is allowed on this table,
+      // only UPDATE/DELETE/TRUNCATE are trigger-blocked.
+      const detail = await createDetailViaApi(sunriseAdminToken, { bankName: "First Bank" });
+      const admin = await prisma.user.findFirstOrThrow({ where: { schoolId: sunriseId, role: UserRole.SCHOOL_ADMIN } });
+      const tiedAt = new Date();
+      const [lowerId, higherId] = [randomUUID(), randomUUID()].sort();
+
+      for (const id of [lowerId, higherId]) {
+        await prisma.$executeRaw`
+          INSERT INTO school_payment_detail_history
+            (id, school_id, payment_detail_id, label, bank_name, account_name, account_number, is_active, superseded_by_user_id, superseded_at, created_at, updated_at)
+          VALUES
+            (${id}::uuid, ${sunriseId}::uuid, ${detail.id}::uuid, ${detail.label}, 'First Bank', 'Sunrise', '0123456789', true, ${admin.id}::uuid, ${tiedAt}, now(), now())
+        `;
+      }
+
+      const history = await request(app.getHttpServer())
+        .get(`/api/v1/fees/payment-details/${detail.id}/history?pageSize=100`)
+        .set(auth(sunriseAdminToken));
+      expect(history.status).toBe(200);
+      const ids = history.body.items.map((item: { id: string }) => item.id);
+      expect(ids.indexOf(higherId)).toBeLessThan(ids.indexOf(lowerId));
+    });
   });
 
   describe("GET /me/payment-details (parent)", () => {
@@ -480,6 +521,23 @@ describe("School payment details (e2e) — SPEC_V0.10.md §4/§5/§6, v0.10 step
       expect(row).toBeTruthy();
 
       await expect(prisma.$executeRaw`DELETE FROM school_payment_detail_history WHERE id = ${row.id}::uuid`).rejects.toThrow(/append-only/);
+    });
+  });
+
+  describe("school_payment_details_shape_chk rejects a non-alphanumeric accountNumber at the DB layer (fix round, migration 20261220082124)", () => {
+    it("a direct INSERT with accountNumber '------' or '- - - - -' is rejected by the DB CHECK, not just the DTO", async () => {
+      const admin = await prisma.user.findFirstOrThrow({ where: { schoolId: sunriseId, role: UserRole.SCHOOL_ADMIN } });
+
+      for (const accountNumber of ["------", "- - - - -"]) {
+        await expect(
+          prisma.$executeRaw`
+            INSERT INTO school_payment_details
+              (id, school_id, label, bank_name, account_name, account_number, is_active, created_by_user_id, updated_by_user_id, created_at, updated_at)
+            VALUES
+              (${randomUUID()}::uuid, ${sunriseId}::uuid, ${freshLabel("CHK")}, 'GTBank', 'Sunrise', ${accountNumber}, true, ${admin.id}::uuid, ${admin.id}::uuid, now(), now())
+          `,
+        ).rejects.toThrow(/school_payment_details_shape_chk|violates check constraint/);
+      }
     });
   });
 
