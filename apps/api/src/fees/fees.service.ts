@@ -20,6 +20,9 @@ import type {
   LedgerEntryRecord,
   PaymentNoticeRecord,
   PaymentNoticeStaffRecord,
+  SchoolPaymentDetailHistoryRecord,
+  SchoolPaymentDetailParentRecord,
+  SchoolPaymentDetailRecord,
 } from "@scholametric/shared";
 import { computeBalance, computeFifoTermBreakdown, wouldReversalOverdrawRefunds, type LedgerAggregateRow } from "./ledger-math";
 import { CreateFeeScheduleDto } from "./dto/create-fee-schedule.dto";
@@ -36,6 +39,8 @@ import { CreatePaymentNoticeDto } from "./dto/create-payment-notice.dto";
 import { ConfirmPaymentNoticeDto } from "./dto/confirm-payment-notice.dto";
 import { RejectPaymentNoticeDto } from "./dto/reject-payment-notice.dto";
 import { ListPaymentNoticesQueryDto } from "./dto/list-payment-notices-query.dto";
+import { CreatePaymentDetailDto } from "./dto/create-payment-detail.dto";
+import { UpdatePaymentDetailDto } from "./dto/update-payment-detail.dto";
 
 const scheduleInclude = {
   items: { orderBy: { position: "asc" } },
@@ -89,6 +94,21 @@ interface PaymentNoticeLockRow {
 }
 
 const MAX_PENDING_PAYMENT_NOTICES_PER_STUDENT = 10;
+
+// v0.10 step 3d — same reasoning as PaymentNoticeLockRow above: raw,
+// read only to decide what to do under the lock (compute `next` and
+// whether this PATCH is a no-op); the eventual response is always built
+// from a second, ORM-shaped re-read (toPaymentDetailRecord), never from
+// this one.
+interface PaymentDetailLockRow {
+  id: string;
+  label: string;
+  bankName: string;
+  accountName: string;
+  accountNumber: string;
+  instructions: string | null;
+  isActive: boolean;
+}
 
 type GenerationBucket = "created" | "alreadyComplete" | "scheduleChanged" | "unmatched" | "skippedInactive" | "failed";
 
@@ -147,6 +167,18 @@ export class FeesService {
   // notice/student under the SAME bank reference genuinely blocks on it
   // rather than racing past and creating a second, duplicate payment.
   static testHookAfterDuplicateTransferCheck: () => Promise<void> = async () => {};
+
+  // v0.10 step 3d — TEST SEAM, no-op in production. Same reasoning as
+  // the hooks above (static, not instance: FeesService is request-
+  // scoped). Called from updatePaymentDetail, right after the target
+  // row's own SELECT ... FOR UPDATE has returned the CURRENT (locked,
+  // fresh) row, before the no-op check, the history snapshot, or the
+  // update itself. Lets a test pause a PATCH mid-transaction, WHILE it
+  // still holds the row lock, to prove a concurrent PATCH of the SAME
+  // row genuinely blocks on it — reads THIS PATCH's committed result as
+  // its own "current" state, rather than racing past and losing an
+  // update or a history snapshot. See updatePaymentDetail's own call site.
+  static testHookAfterPaymentDetailLockAcquired: () => Promise<void> = async () => {};
 
   // GET /fees/students (SPEC_V0.10.md §5) — the Bursar's own, narrower
   // lookup. Deliberately NOT a call into StudentsService: the Bursar must
@@ -1307,6 +1339,226 @@ export class FeesService {
     return toStaffRecord(updated);
   }
 
+  // v0.10 step 3d (SPEC_V0.10.md §4/§5/§6) — "publish" is an ordinary
+  // create with isActive true, not a separate draft/publish workflow
+  // (decided 2026-12-20); isActive defaults true when absent so a
+  // normal create "publishes" immediately, but an Admin/Proprietor can
+  // pass isActive: false to prepare an account hidden. No lock needed —
+  // a plain insert, serialized against a same-label collision only by
+  // the partial unique index (school_id, label) WHERE is_active = true,
+  // same as createSchedule's own P2002 -> 409 translation above.
+  async createPaymentDetail(dto: CreatePaymentDetailDto, currentUser: AuthenticatedUser): Promise<SchoolPaymentDetailRecord> {
+    const schoolId = this.tenantContext.schoolId;
+    try {
+      const created = await this.prisma.schoolPaymentDetail.create({
+        data: {
+          schoolId,
+          label: dto.label,
+          bankName: dto.bankName,
+          accountName: dto.accountName,
+          accountNumber: dto.accountNumber,
+          instructions: dto.instructions ?? null,
+          isActive: dto.isActive ?? true,
+          createdByUserId: currentUser.userId,
+          updatedByUserId: currentUser.userId,
+        },
+      });
+      return toPaymentDetailRecord(created);
+    } catch (error) {
+      throwIfUniqueConstraint(error, "An active payment detail with this label already exists.");
+    }
+  }
+
+  // Bursar/Admin/Proprietor's own management list (SPEC_V0.10.md §5) —
+  // every row, active AND inactive: staff need to see a retired account
+  // to reactivate or review it, unlike the parent-facing list below,
+  // which is active-only. Active rows first, alphabetically — this is a
+  // small, hand-managed list (a school has a handful of accounts), not a
+  // work queue, so there's no "oldest first" reasoning to apply here.
+  async listPaymentDetails(query: PaginationQueryDto): Promise<Paginated<SchoolPaymentDetailRecord>> {
+    const schoolId = this.tenantContext.schoolId;
+    const where = forSchool(schoolId, {});
+
+    const [rows, total] = await this.prisma.$transaction([
+      this.prisma.schoolPaymentDetail.findMany({
+        where,
+        orderBy: [{ isActive: "desc" }, { label: "asc" }, { id: "asc" }],
+        skip: (query.page - 1) * query.pageSize,
+        take: query.pageSize,
+      }),
+      this.prisma.schoolPaymentDetail.count({ where }),
+    ]);
+
+    return paginate(rows.map(toPaymentDetailRecord), total, query.page, query.pageSize);
+  }
+
+  // GET /me/payment-details (SPEC_V0.10.md §4/§5/§6) — active rows only
+  // ("parents see all active ones"), trimmed to the parent-facing shape
+  // (toParentPaymentDetailRecord). Paginated like every other list
+  // endpoint (CLAUDE.md §5) even though a real school has only a handful
+  // of accounts. No childId/assertChildBelongsToCaller — this is
+  // school-wide, not per-child, resolved purely from the caller's own
+  // JWT-scoped TenantContext, same schoolId source every other method on
+  // this service already uses directly.
+  async listActivePaymentDetailsForParent(query: PaginationQueryDto): Promise<Paginated<SchoolPaymentDetailParentRecord>> {
+    const schoolId = this.tenantContext.schoolId;
+    const where = { schoolId, isActive: true };
+
+    const [rows, total] = await this.prisma.$transaction([
+      this.prisma.schoolPaymentDetail.findMany({
+        where,
+        orderBy: [{ label: "asc" }, { id: "asc" }],
+        skip: (query.page - 1) * query.pageSize,
+        take: query.pageSize,
+      }),
+      this.prisma.schoolPaymentDetail.count({ where }),
+    ]);
+
+    return paginate(rows.map(toParentPaymentDetailRecord), total, query.page, query.pageSize);
+  }
+
+  // v0.10 step 3d (SPEC_V0.10.md §4/§5/§6, Q4) — last-writer-wins, no
+  // optimistic locking: a genuine partial PATCH, serialized only against
+  // ANOTHER concurrent PATCH of the SAME row (the FOR UPDATE row lock
+  // below — same mechanism confirmPaymentNotice's own notice-row lock
+  // uses, no new advisory lock needed). Two rules enforced here, not in
+  // the DTO (neither can be, without reading the row): an entirely
+  // empty body is a 400, checked BEFORE the lock (cheap, no DB access
+  // needed); a PATCH whose merged values are IDENTICAL to the row's
+  // CURRENT ones is a no-op — it writes no history row and no update at
+  // all, tagged SKIP_AUDIT same as every other idempotent-replay path
+  // in this module, since nothing new actually happened. Order inside
+  // the transaction: lock the row (FOR UPDATE) -> read it fresh -> seam
+  // -> compute `next` and compare to `current` -> (if different) write
+  // the history snapshot of `current` THEN apply the update, same
+  // transaction — a P2002 on the update (the active-label unique index)
+  // rolls back the whole transaction, so a FAILED PATCH never leaves a
+  // history row behind either.
+  async updatePaymentDetail(
+    id: string,
+    dto: UpdatePaymentDetailDto,
+    currentUser: AuthenticatedUser,
+  ): Promise<{ record: SchoolPaymentDetailRecord; replayed: boolean }> {
+    const schoolId = this.tenantContext.schoolId;
+
+    const hasAnyField = [dto.label, dto.bankName, dto.accountName, dto.accountNumber, dto.instructions, dto.isActive].some(
+      (field) => field !== undefined,
+    );
+    if (!hasAnyField) {
+      throw new BadRequestException("At least one field must be provided.");
+    }
+
+    const exists = await this.prisma.schoolPaymentDetail.findFirst({ where: { schoolId, id } });
+    if (!exists) {
+      throw new NotFoundException("Payment detail not found.");
+    }
+
+    try {
+      const outcome = await runLockedTransaction(this.prisma, async (tx) => {
+        const rows = await tx.$queryRaw<PaymentDetailLockRow[]>`
+          SELECT id, label, bank_name AS "bankName", account_name AS "accountName",
+                 account_number AS "accountNumber", instructions, is_active AS "isActive"
+          FROM school_payment_details
+          WHERE id = ${id}::uuid AND school_id = ${schoolId}::uuid
+          FOR UPDATE
+        `;
+        const current = rows[0];
+        if (!current) {
+          return { kind: "notFound" as const };
+        }
+
+        // v0.10 step 3d — TEST SEAM, no-op in production. See the
+        // static property's own comment for why this exists.
+        await FeesService.testHookAfterPaymentDetailLockAcquired();
+
+        const next = {
+          label: dto.label ?? current.label,
+          bankName: dto.bankName ?? current.bankName,
+          accountName: dto.accountName ?? current.accountName,
+          accountNumber: dto.accountNumber ?? current.accountNumber,
+          instructions: dto.instructions !== undefined ? dto.instructions : current.instructions,
+          isActive: dto.isActive ?? current.isActive,
+        };
+
+        const unchanged =
+          next.label === current.label &&
+          next.bankName === current.bankName &&
+          next.accountName === current.accountName &&
+          next.accountNumber === current.accountNumber &&
+          (next.instructions ?? null) === (current.instructions ?? null) &&
+          next.isActive === current.isActive;
+
+        if (unchanged) {
+          return { kind: "noop" as const };
+        }
+
+        await tx.schoolPaymentDetailHistory.create({
+          data: {
+            schoolId,
+            paymentDetailId: id,
+            label: current.label,
+            bankName: current.bankName,
+            accountName: current.accountName,
+            accountNumber: current.accountNumber,
+            instructions: current.instructions,
+            isActive: current.isActive,
+            supersededByUserId: currentUser.userId,
+            supersededAt: new Date(),
+          },
+        });
+
+        await tx.schoolPaymentDetail.update({
+          where: { id },
+          data: { ...next, updatedByUserId: currentUser.userId },
+        });
+
+        return { kind: "updated" as const };
+      });
+
+      switch (outcome.kind) {
+        case "notFound":
+          throw new NotFoundException("Payment detail not found.");
+        case "noop": {
+          const row = await this.prisma.schoolPaymentDetail.findUniqueOrThrow({ where: { id } });
+          const record = toPaymentDetailRecord(row) as SchoolPaymentDetailRecord & Record<symbol, unknown>;
+          record[SKIP_AUDIT] = true;
+          return { record, replayed: true };
+        }
+        case "updated": {
+          const row = await this.prisma.schoolPaymentDetail.findUniqueOrThrow({ where: { id } });
+          return { record: toPaymentDetailRecord(row), replayed: false };
+        }
+      }
+    } catch (error) {
+      throwIfUniqueConstraint(error, "An active payment detail with this label already exists.");
+    }
+  }
+
+  // GET /fees/payment-details/:id/history (SPEC_V0.10.md §5 — Admin +
+  // Proprietor, same pair as everything else this step gates) — newest
+  // change first, unlike listPaymentDetails' alphabetical order: a
+  // reviewer wants the most recent edit at the top.
+  async listPaymentDetailHistory(id: string, query: PaginationQueryDto): Promise<Paginated<SchoolPaymentDetailHistoryRecord>> {
+    const schoolId = this.tenantContext.schoolId;
+    const detail = await this.prisma.schoolPaymentDetail.findFirst({ where: { schoolId, id } });
+    if (!detail) {
+      throw new NotFoundException("Payment detail not found.");
+    }
+
+    const where = { schoolId, paymentDetailId: id };
+    const [rows, total] = await this.prisma.$transaction([
+      this.prisma.schoolPaymentDetailHistory.findMany({
+        where,
+        orderBy: [{ supersededAt: "desc" }, { id: "asc" }],
+        skip: (query.page - 1) * query.pageSize,
+        take: query.pageSize,
+      }),
+      this.prisma.schoolPaymentDetailHistory.count({ where }),
+    ]);
+
+    return paginate(rows.map(toHistoryRecord), total, query.page, query.pageSize);
+  }
+
   // v0.10 step 2 (SPEC_V0.10.md §4) — review item 3: the DB aggregate
   // (GROUP BY type and effective term, reversals joined to the type AND
   // term they reverse) is the source of truth; computeBalance/
@@ -1465,6 +1717,51 @@ function toParentRecord(row: PaymentNoticeParentRow): PaymentNoticeRecord {
     reason: row.reason,
     receiptNumber: row.ledgerEntry?.receiptNumber ?? null,
     createdAt: row.createdAt.toISOString(),
+  };
+}
+
+type SchoolPaymentDetailRow = Prisma.SchoolPaymentDetailGetPayload<Record<string, never>>;
+type SchoolPaymentDetailHistoryRow = Prisma.SchoolPaymentDetailHistoryGetPayload<Record<string, never>>;
+
+function toPaymentDetailRecord(row: SchoolPaymentDetailRow): SchoolPaymentDetailRecord {
+  return {
+    id: row.id,
+    label: row.label,
+    bankName: row.bankName,
+    accountName: row.accountName,
+    accountNumber: row.accountNumber,
+    instructions: row.instructions,
+    isActive: row.isActive,
+    createdByUserId: row.createdByUserId,
+    updatedByUserId: row.updatedByUserId,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+function toParentPaymentDetailRecord(row: SchoolPaymentDetailRow): SchoolPaymentDetailParentRecord {
+  return {
+    id: row.id,
+    label: row.label,
+    bankName: row.bankName,
+    accountName: row.accountName,
+    accountNumber: row.accountNumber,
+    instructions: row.instructions,
+  };
+}
+
+function toHistoryRecord(row: SchoolPaymentDetailHistoryRow): SchoolPaymentDetailHistoryRecord {
+  return {
+    id: row.id,
+    paymentDetailId: row.paymentDetailId,
+    label: row.label,
+    bankName: row.bankName,
+    accountName: row.accountName,
+    accountNumber: row.accountNumber,
+    instructions: row.instructions,
+    isActive: row.isActive,
+    supersededByUserId: row.supersededByUserId,
+    supersededAt: row.supersededAt.toISOString(),
   };
 }
 

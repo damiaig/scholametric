@@ -19,6 +19,8 @@ import { ReverseEntryDto } from "./dto/reverse-entry.dto";
 import { ListPaymentNoticesQueryDto } from "./dto/list-payment-notices-query.dto";
 import { ConfirmPaymentNoticeDto } from "./dto/confirm-payment-notice.dto";
 import { RejectPaymentNoticeDto } from "./dto/reject-payment-notice.dto";
+import { CreatePaymentDetailDto } from "./dto/create-payment-detail.dto";
+import { UpdatePaymentDetailDto } from "./dto/update-payment-detail.dto";
 
 // v0.10 step 1/2 (SPEC_V0.10.md §5/§6) — the role matrix for everything
 // built so far: PROPRIETOR/SCHOOL_ADMIN write schedules AND adjustments;
@@ -202,5 +204,49 @@ export class FeesController {
   @HttpCode(HttpStatus.OK)
   rejectPaymentNotice(@Param("id", ParseUUIDPipe) id: string, @Body() dto: RejectPaymentNoticeDto, @CurrentUser() user: AuthenticatedUser) {
     return this.feesService.rejectPaymentNotice(id, dto, user);
+  }
+
+  // v0.10 step 3d (SPEC_V0.10.md §5/§6) — Bursar reads the list (same
+  // tier as the ledger/schedule reads above); publishing (create/edit)
+  // and the audit history are Admin/Proprietor only, one tier narrower
+  // than payment notices' decision queue.
+  @Roles(UserRole.PROPRIETOR, UserRole.SCHOOL_ADMIN, UserRole.BURSAR)
+  @Get("payment-details")
+  listPaymentDetails(@Query() query: PaginationQueryDto) {
+    return this.feesService.listPaymentDetails(query);
+  }
+
+  @Roles(UserRole.PROPRIETOR, UserRole.SCHOOL_ADMIN)
+  @Audit("schoolPaymentDetail", "create")
+  @Post("payment-details")
+  createPaymentDetail(@Body() dto: CreatePaymentDetailDto, @CurrentUser() user: AuthenticatedUser) {
+    return this.feesService.createPaymentDetail(dto, user);
+  }
+
+  // PATCH already defaults to 200 (only POST defaults to 201) — no
+  // @HttpCode override needed, same as updateSchedule above. Same
+  // 200-always + Idempotent-Replayed header contract as every other
+  // replay-capable route in this module: a no-op PATCH (merged values
+  // identical to the row's current ones) still 200s, just tagged.
+  @Roles(UserRole.PROPRIETOR, UserRole.SCHOOL_ADMIN)
+  @Audit("schoolPaymentDetail", "update")
+  @Patch("payment-details/:id")
+  async updatePaymentDetail(
+    @Param("id", ParseUUIDPipe) id: string,
+    @Body() dto: UpdatePaymentDetailDto,
+    @CurrentUser() user: AuthenticatedUser,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const { record, replayed } = await this.feesService.updatePaymentDetail(id, dto, user);
+    if (replayed) {
+      res.setHeader("Idempotent-Replayed", "true");
+    }
+    return record;
+  }
+
+  @Roles(UserRole.PROPRIETOR, UserRole.SCHOOL_ADMIN)
+  @Get("payment-details/:id/history")
+  listPaymentDetailHistory(@Param("id", ParseUUIDPipe) id: string, @Query() query: PaginationQueryDto) {
+    return this.feesService.listPaymentDetailHistory(id, query);
   }
 }

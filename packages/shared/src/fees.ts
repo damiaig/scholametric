@@ -325,3 +325,133 @@ export interface PaymentNoticeStaffRecord extends PaymentNoticeRecord {
     classArmLabel: string | null;
   };
 }
+
+// v0.10 step 3d (SPEC_V0.10.md §4/§5/§6) — the school's bank account(s)
+// for parent transfers. accountNumber is free text (decided 2026-12-20:
+// not a strict 10-digit NUBAN) — trimmed, 6-34 characters, letters/
+// digits/spaces/hyphens only, so a 10-digit NUBAN and a longer IBAN both
+// fit without a schema change either way.
+export const MAX_PAYMENT_DETAIL_LABEL_LENGTH = 60;
+export const MAX_PAYMENT_DETAIL_BANK_NAME_LENGTH = 100;
+export const MAX_PAYMENT_DETAIL_ACCOUNT_NAME_LENGTH = 150;
+export const MAX_PAYMENT_DETAIL_INSTRUCTIONS_LENGTH = 1000;
+
+export const paymentDetailAccountNumberRegex = /^[A-Za-z0-9 -]{6,34}$/;
+
+// POST /fees/payment-details — "publish" is just an ordinary create with
+// isActive true, not a separate draft/publish workflow; isActive is
+// optional (default true) so an account can be prepared hidden before
+// its first real use.
+export const createPaymentDetailSchema = z.object({
+  label: z.string().trim().min(1, "A label is required").max(MAX_PAYMENT_DETAIL_LABEL_LENGTH, `Label cannot exceed ${MAX_PAYMENT_DETAIL_LABEL_LENGTH} characters`),
+  bankName: z
+    .string()
+    .trim()
+    .min(1, "A bank name is required")
+    .max(MAX_PAYMENT_DETAIL_BANK_NAME_LENGTH, `Bank name cannot exceed ${MAX_PAYMENT_DETAIL_BANK_NAME_LENGTH} characters`),
+  accountName: z
+    .string()
+    .trim()
+    .min(1, "An account name is required")
+    .max(MAX_PAYMENT_DETAIL_ACCOUNT_NAME_LENGTH, `Account name cannot exceed ${MAX_PAYMENT_DETAIL_ACCOUNT_NAME_LENGTH} characters`),
+  accountNumber: z
+    .string()
+    .trim()
+    .regex(paymentDetailAccountNumberRegex, "Account number must be 6-34 characters of letters, digits, spaces, or hyphens"),
+  instructions: z
+    .string()
+    .trim()
+    .max(MAX_PAYMENT_DETAIL_INSTRUCTIONS_LENGTH, `Instructions cannot exceed ${MAX_PAYMENT_DETAIL_INSTRUCTIONS_LENGTH} characters`)
+    .optional(),
+  isActive: z.boolean().optional(),
+});
+export type CreatePaymentDetailInput = z.infer<typeof createPaymentDetailSchema>;
+
+// PATCH /fees/payment-details/:id — all fields optional, but at least
+// one must be present (an empty body is a 400 — FeesService.
+// updatePaymentDetail). instructions is nullable here, unlike create:
+// sending null (or a blank string) explicitly clears it; omitting the
+// key leaves it unchanged. A PATCH that changes nothing from the
+// row's current values is a no-op — it writes no history row (see
+// school_payment_detail_history's own comment) — not something this
+// schema can express, since "current values" aren't known client-side.
+export const updatePaymentDetailSchema = z
+  .object({
+    label: z
+      .string()
+      .trim()
+      .min(1, "A label is required")
+      .max(MAX_PAYMENT_DETAIL_LABEL_LENGTH, `Label cannot exceed ${MAX_PAYMENT_DETAIL_LABEL_LENGTH} characters`)
+      .optional(),
+    bankName: z
+      .string()
+      .trim()
+      .min(1, "A bank name is required")
+      .max(MAX_PAYMENT_DETAIL_BANK_NAME_LENGTH, `Bank name cannot exceed ${MAX_PAYMENT_DETAIL_BANK_NAME_LENGTH} characters`)
+      .optional(),
+    accountName: z
+      .string()
+      .trim()
+      .min(1, "An account name is required")
+      .max(MAX_PAYMENT_DETAIL_ACCOUNT_NAME_LENGTH, `Account name cannot exceed ${MAX_PAYMENT_DETAIL_ACCOUNT_NAME_LENGTH} characters`)
+      .optional(),
+    accountNumber: z
+      .string()
+      .trim()
+      .regex(paymentDetailAccountNumberRegex, "Account number must be 6-34 characters of letters, digits, spaces, or hyphens")
+      .optional(),
+    instructions: z
+      .string()
+      .trim()
+      .max(MAX_PAYMENT_DETAIL_INSTRUCTIONS_LENGTH, `Instructions cannot exceed ${MAX_PAYMENT_DETAIL_INSTRUCTIONS_LENGTH} characters`)
+      .nullable()
+      .optional(),
+    isActive: z.boolean().optional(),
+  })
+  .refine((data) => Object.values(data).some((value) => value !== undefined), { message: "At least one field must be provided." });
+export type UpdatePaymentDetailInput = z.infer<typeof updatePaymentDetailSchema>;
+
+export interface SchoolPaymentDetailRecord {
+  id: string;
+  label: string;
+  bankName: string;
+  accountName: string;
+  accountNumber: string;
+  instructions: string | null;
+  isActive: boolean;
+  createdByUserId: string;
+  updatedByUserId: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+// Returned to a PARENT (GET /me/payment-details) — only what a parent
+// transferring money needs: no isActive (only active rows are ever
+// returned here at all, so the flag is redundant) and no created/
+// updatedByUserId — same "parent view hides staff-only fields"
+// precedent as PaymentNoticeRecord.
+export interface SchoolPaymentDetailParentRecord {
+  id: string;
+  label: string;
+  bankName: string;
+  accountName: string;
+  accountNumber: string;
+  instructions: string | null;
+}
+
+// GET /fees/payment-details/:id/history — supersededByUserId/
+// supersededAt name the EDITOR and the moment of the change that made
+// these values stale, not this row's own "author": the values
+// themselves are what this detail said immediately BEFORE that edit.
+export interface SchoolPaymentDetailHistoryRecord {
+  id: string;
+  paymentDetailId: string;
+  label: string;
+  bankName: string;
+  accountName: string;
+  accountNumber: string;
+  instructions: string | null;
+  isActive: boolean;
+  supersededByUserId: string;
+  supersededAt: string;
+}

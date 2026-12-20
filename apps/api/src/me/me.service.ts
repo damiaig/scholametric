@@ -28,7 +28,7 @@ import { FeesService } from "../fees/fees.service";
 import type { CreatePaymentNoticeDto } from "../fees/dto/create-payment-notice.dto";
 import type { PaginationQueryDto } from "../common/pagination/pagination-query.dto";
 import type { Paginated } from "../common/pagination/paginate";
-import type { PaymentNoticeRecord } from "@scholametric/shared";
+import type { PaymentNoticeRecord, SchoolPaymentDetailParentRecord } from "@scholametric/shared";
 
 export interface MyClassTeacherOfEntry {
   classArmId: string;
@@ -526,6 +526,15 @@ export class MeService {
   async listChildPaymentNotices(userId: string, childId: string, query: PaginationQueryDto): Promise<Paginated<PaymentNoticeRecord>> {
     await this.assertChildBelongsToCaller(userId, childId);
     return this.feesService.listPaymentNoticesForStudent(childId, query);
+  }
+
+  // GET /me/payment-details (SPEC_V0.10.md §4/§5/§6) — no childId, no
+  // assertChildBelongsToCaller: unlike every getChild*/sendChild* method
+  // above, this is school-wide, not per-child. FeesService resolves the
+  // caller's school itself from TenantContext (already scoped off the
+  // caller's own JWT), the same source every other method on it uses.
+  async getMyPaymentDetails(query: PaginationQueryDto): Promise<Paginated<SchoolPaymentDetailParentRecord>> {
+    return this.feesService.listActivePaymentDetailsForParent(query);
   }
 
   // Reuses the same class-teacher/subject-teacher join shape as

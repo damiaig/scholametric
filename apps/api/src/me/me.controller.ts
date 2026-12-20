@@ -307,4 +307,13 @@ export class MeController {
   ) {
     return this.meService.listChildPaymentNotices(user.userId, childId, query);
   }
+
+  // v0.10 step 3d (SPEC_V0.10.md §4/§5/§6) — school-wide, not per-child
+  // (no childId param, unlike every route above): the active bank
+  // account(s) a parent transfers fees into.
+  @Roles(UserRole.PARENT)
+  @Get("payment-details")
+  myPaymentDetails(@Query() query: PaginationQueryDto) {
+    return this.meService.getMyPaymentDetails(query);
+  }
 }
