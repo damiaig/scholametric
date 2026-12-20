@@ -163,6 +163,8 @@ model School {
   ledgerEntries             LedgerEntry[]
   receiptCounter            ReceiptCounter?
   paymentNotices            PaymentNotice[]
+  schoolPaymentDetails      SchoolPaymentDetail[]
+  schoolPaymentDetailHistory SchoolPaymentDetailHistory[]
 
   @@map("schools")
 }
@@ -226,6 +228,9 @@ model User {
   ledgerEntriesRecorded            LedgerEntry[]              @relation("LedgerEntryRecordedBy")
   paymentNoticesSent               PaymentNotice[]            @relation("PaymentNoticeSentBy")
   paymentNoticesDecided            PaymentNotice[]            @relation("PaymentNoticeDecidedBy")
+  paymentDetailsCreated            SchoolPaymentDetail[]      @relation("SchoolPaymentDetailCreatedBy")
+  paymentDetailsUpdated            SchoolPaymentDetail[]      @relation("SchoolPaymentDetailUpdatedBy")
+  paymentDetailHistorySuperseded   SchoolPaymentDetailHistory[] @relation("SchoolPaymentDetailHistorySupersededBy")
 
   @@unique([schoolId, email])
   @@unique([schoolId, username])
@@ -1729,4 +1734,91 @@ model PaymentNotice {
   @@index([schoolId, studentId])
   @@index([schoolId, status])
   @@map("payment_notices")
+}
+
+// v0.10 step 3d (SPEC_V0.10.md §4/§5/§6) — the school's bank account(s)
+// for parent transfers: label + bank name/account name/account number +
+// free-text instructions. Editable (unlike every other table in this
+// module, which is either append-only or decided-once) — a typo is
+// fixed in place, never superseded by a new row — but every edit keeps
+// the full OLD state in school_payment_detail_history below: a wrong
+// account number shown to a parent is a real fraud risk. No delete,
+// ever (decided 2026-12-20) — retiring an account sets is_active false;
+// there is no code path, present or future meant to use this table,
+// that removes a row. A school may have more than one (parents see
+// every active one); "publish" is just an ordinary create/edit with
+// isActive true, not a separate draft state — POST takes an optional
+// isActive (default true) so an account can be prepared hidden before
+// its first real use.
+model SchoolPaymentDetail {
+  id              String   @id @default(uuid(7)) @db.Uuid
+  schoolId        String   @map("school_id") @db.Uuid
+  label           String
+  bankName        String   @map("bank_name")
+  accountName     String   @map("account_name")
+  // Free text, not a strict 10-digit NUBAN (decided 2026-12-20): trimmed,
+  // 6-34 characters, letters/digits/spaces/hyphens only — a raw CHECK
+  // mirrors this exactly (migration SQL). Covers a NUBAN and a longer
+  // IBAN alike, for a future international school, without a schema
+  // change either way.
+  accountNumber   String   @map("account_number")
+  instructions    String?
+  isActive        Boolean  @default(true) @map("is_active")
+  createdByUserId String   @map("created_by_user_id") @db.Uuid
+  updatedByUserId String   @map("updated_by_user_id") @db.Uuid
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+
+  school        School                       @relation(fields: [schoolId], references: [id])
+  createdByUser User                         @relation("SchoolPaymentDetailCreatedBy", fields: [createdByUserId], references: [id], onDelete: Restrict)
+  updatedByUser User                         @relation("SchoolPaymentDetailUpdatedBy", fields: [updatedByUserId], references: [id], onDelete: Restrict)
+  history       SchoolPaymentDetailHistory[]
+
+  // Raw SQL in this model's migration (--create-only, reviewed, per
+  // CLAUDE.md §5): the shape CHECK (non-blank + length caps on label/
+  // bank_name/account_name; the account_number charset/length regex;
+  // instructions length cap) and a PARTIAL unique index on
+  // (school_id, label) WHERE is_active = true — Prisma's DSL can't
+  // express a partial index, same precedent as every is_current/
+  // is_primary partial unique elsewhere in this file. A create or a
+  // reactivating/renaming PATCH that would collide with another ACTIVE
+  // row's label is a 409 (FeesService.createPaymentDetail/
+  // updatePaymentDetail), backed by this index, not just app logic.
+  @@index([schoolId])
+  @@map("school_payment_details")
+}
+
+// v0.10 step 3d — append-only snapshot of the OLD (superseded) values,
+// written once per PATCH that actually changes something (a no-op PATCH
+// — new values identical to current — writes no history row at all, see
+// FeesService.updatePaymentDetail). supersededByUserId/supersededAt name
+// the EDITOR and moment of the change that made THESE values stale; they
+// are not this row's own "author" in the usual sense — the values above
+// are whatever this detail said immediately BEFORE that edit. Two
+// hand-added triggers (migration SQL, same shape as ledger_entries'
+// append-only guard) block UPDATE, DELETE, and TRUNCATE outright, not
+// just as a backstop behind "the service never does this" — no code
+// path, present or future, can mutate a row here once written (decided
+// 2026-12-20, see docs/DECISIONS.md).
+model SchoolPaymentDetailHistory {
+  id                 String   @id @default(uuid(7)) @db.Uuid
+  schoolId           String   @map("school_id") @db.Uuid
+  paymentDetailId    String   @map("payment_detail_id") @db.Uuid
+  label              String
+  bankName           String   @map("bank_name")
+  accountName        String   @map("account_name")
+  accountNumber      String   @map("account_number")
+  instructions       String?
+  isActive           Boolean  @map("is_active")
+  supersededByUserId String   @map("superseded_by_user_id") @db.Uuid
+  supersededAt       DateTime @map("superseded_at")
+  createdAt          DateTime @default(now()) @map("created_at")
+  updatedAt          DateTime @updatedAt @map("updated_at")
+
+  school           School              @relation(fields: [schoolId], references: [id])
+  paymentDetail    SchoolPaymentDetail @relation(fields: [paymentDetailId], references: [id], onDelete: Restrict)
+  supersededByUser User                @relation("SchoolPaymentDetailHistorySupersededBy", fields: [supersededByUserId], references: [id], onDelete: Restrict)
+
+  @@index([schoolId, paymentDetailId])
+  @@map("school_payment_detail_history")
 }
