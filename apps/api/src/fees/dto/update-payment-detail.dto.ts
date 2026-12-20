@@ -1,5 +1,5 @@
 import { Transform } from "class-transformer";
-import { IsBoolean, IsOptional, IsString, Matches, MaxLength, MinLength } from "class-validator";
+import { IsBoolean, IsOptional, IsString, Matches, MaxLength, MinLength, Validate } from "class-validator";
 import {
   MAX_PAYMENT_DETAIL_ACCOUNT_NAME_LENGTH,
   MAX_PAYMENT_DETAIL_BANK_NAME_LENGTH,
@@ -7,6 +7,7 @@ import {
   MAX_PAYMENT_DETAIL_LABEL_LENGTH,
   paymentDetailAccountNumberRegex,
 } from "@scholametric/shared";
+import { PaymentDetailAccountNumberAlphanumericConstraint } from "./payment-detail-account-number.validator";
 
 // PATCH /fees/payment-details/:id (SPEC_V0.10.md §4/§5/§6) — every
 // field optional (a genuine partial PATCH, Q4: last-writer-wins, no
@@ -48,10 +49,15 @@ export class UpdatePaymentDetailDto {
   })
   accountName?: string;
 
+  // Same two-constraint shape as CreatePaymentDetailDto's own
+  // accountNumber (fix round, 2026-12-20): shape regex plus a minimum
+  // alphanumeric-character count, so "------"/"- - - - -" are rejected
+  // even though they pass the shape alone.
   @IsOptional()
   @Transform(({ value }) => (typeof value === "string" ? value.trim() : value))
   @IsString()
   @Matches(paymentDetailAccountNumberRegex, { message: "Account number must be 6-34 characters of letters, digits, spaces, or hyphens." })
+  @Validate(PaymentDetailAccountNumberAlphanumericConstraint)
   accountNumber?: string;
 
   @IsOptional()

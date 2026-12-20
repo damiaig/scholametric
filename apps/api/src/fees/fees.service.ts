@@ -1549,7 +1549,7 @@ export class FeesService {
     const [rows, total] = await this.prisma.$transaction([
       this.prisma.schoolPaymentDetailHistory.findMany({
         where,
-        orderBy: [{ supersededAt: "desc" }, { id: "asc" }],
+        orderBy: [{ supersededAt: "desc" }, { id: "desc" }],
         skip: (query.page - 1) * query.pageSize,
         take: query.pageSize,
       }),

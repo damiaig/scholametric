@@ -338,6 +338,25 @@ export const MAX_PAYMENT_DETAIL_INSTRUCTIONS_LENGTH = 1000;
 
 export const paymentDetailAccountNumberRegex = /^[A-Za-z0-9 -]{6,34}$/;
 
+// Fix round, 2026-12-20 — the shape regex alone let through strings with
+// NO real content at all ("------", "- - - - -": 6-34 chars, charset-
+// valid, zero letters/digits). A SEPARATE rule, checked everywhere this
+// field is validated (Zod here, both class-validator DTOs, and a DB
+// CHECK via a NEW migration — never editing the original 3d one):
+// stripping every non-alphanumeric character must leave at least this
+// many characters. Deliberately a strip-and-count, not a regex
+// lookahead — the SAME operation in JS and SQL (`regexp_replace(...,
+// '[^A-Za-z0-9]', '', 'g')` then `length(...)`) is far less likely to
+// silently diverge between the two engines than a lookahead/Unicode-
+// class subtlety would be (see docs/BACKLOG.md's existing note on the
+// payment-notices duplicate-transfer guard's own JS-vs-Postgres `\s`
+// risk — this is deliberately NOT repeating that mistake).
+export const MIN_PAYMENT_DETAIL_ACCOUNT_NUMBER_ALPHANUMERIC = 6;
+
+export function countPaymentDetailAccountNumberAlphanumeric(value: string): number {
+  return value.replace(/[^A-Za-z0-9]/g, "").length;
+}
+
 // POST /fees/payment-details — "publish" is just an ordinary create with
 // isActive true, not a separate draft/publish workflow; isActive is
 // optional (default true) so an account can be prepared hidden before
@@ -357,7 +376,11 @@ export const createPaymentDetailSchema = z.object({
   accountNumber: z
     .string()
     .trim()
-    .regex(paymentDetailAccountNumberRegex, "Account number must be 6-34 characters of letters, digits, spaces, or hyphens"),
+    .regex(paymentDetailAccountNumberRegex, "Account number must be 6-34 characters of letters, digits, spaces, or hyphens")
+    .refine(
+      (value) => countPaymentDetailAccountNumberAlphanumeric(value) >= MIN_PAYMENT_DETAIL_ACCOUNT_NUMBER_ALPHANUMERIC,
+      `Account number must contain at least ${MIN_PAYMENT_DETAIL_ACCOUNT_NUMBER_ALPHANUMERIC} letters or digits`,
+    ),
   instructions: z
     .string()
     .trim()
@@ -399,6 +422,10 @@ export const updatePaymentDetailSchema = z
       .string()
       .trim()
       .regex(paymentDetailAccountNumberRegex, "Account number must be 6-34 characters of letters, digits, spaces, or hyphens")
+      .refine(
+        (value) => countPaymentDetailAccountNumberAlphanumeric(value) >= MIN_PAYMENT_DETAIL_ACCOUNT_NUMBER_ALPHANUMERIC,
+        `Account number must contain at least ${MIN_PAYMENT_DETAIL_ACCOUNT_NUMBER_ALPHANUMERIC} letters or digits`,
+      )
       .optional(),
     instructions: z
       .string()
