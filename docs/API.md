@@ -3469,8 +3469,11 @@ instructions?, isActive? }`. `label` ≤ 60 chars, `bankName` ≤ 100, `accountN
 `instructions` ≤ 1000 — all non-blank after trimming where required (`instructions` is
 optional; blank/whitespace-only is stored as `null`). `accountNumber` is **free text**,
 not a strict 10-digit NUBAN (decided 2026-12-20, so a longer IBAN fits too for a future
-international school): trimmed, 6-34 characters, letters/digits/spaces/hyphens only —
-mirrored exactly by a DB `CHECK` (migration `20261220075756`). `isActive` defaults
+international school): trimmed, 6-34 characters, letters/digits/spaces/hyphens only, AND
+at least 6 of those characters must be letters/digits (fix round, 2026-12-20 — the charset
+rule alone let a value like `"------"` or `"- - - - -"` through) — both rules mirrored
+exactly by a DB `CHECK` (migration `20261220075756`, tightened by `20261220082124`).
+`isActive` defaults
 `true` — "publishing" is just an ordinary create with `isActive: true`, not a separate
 draft/publish workflow; pass `isActive: false` to prepare an account hidden before its
 first real use. `409` ("An active payment detail with this label already exists.") if
@@ -3513,7 +3516,8 @@ needed) with the updated `SchoolPaymentDetailRecord`. Writes an `audit_logs` row
 `PROPRIETOR`/`SCHOOL_ADMIN` only — one tier narrower than the list above (Bursar reads
 the live list, not the audit trail). `404` if the detail doesn't exist in this school.
 **Response `200`**: `{ items: SchoolPaymentDetailHistoryRecord[], total, page, pageSize
-}`, newest change first (`supersededAt desc`). Each item
+}`, newest change first (`supersededAt desc`, tiebreak `id desc` — fix round, 2026-12-20).
+Each item
 `{ id, paymentDetailId, label, bankName, accountName, accountNumber, instructions,
 isActive, supersededByUserId, supersededAt }` — these are the values the detail **used
 to say immediately BEFORE** the edit named by `supersededByUserId`/`supersededAt`; that

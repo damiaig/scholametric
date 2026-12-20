@@ -146,14 +146,22 @@
   `school_payment_detail_history.paymentDetailId` is `onDelete: Restrict`, a detail that was
   ever `PATCH`ed can never be removed either, through any path. `payment-details.e2e-spec.ts`
   therefore makes no attempt to clean up rows it creates (every label is a fresh `randomUUID()`,
-  so nothing collides across runs). This is CI-safe (`global-setup.ts` drops and recreates
-  `scholametric_test` on every run) but means a LOCAL test database accumulates a few rows in
-  both tables every time this file runs. The accumulation is harmless on its own, but the
-  staff list (`GET /fees/payment-details`) and the parent list (`GET /me/payment-details`) are
-  both paginated — after enough accumulated local runs (likely hundreds, given a handful of
-  rows per run), a test asserting "my own row is on this page" could in principle need a larger
-  `pageSize` than it does today, or start failing. If that is ever seen locally, reset the local
-  test database (or just the two tables) rather than debugging the test logic.
+  so nothing collides across runs). Confirmed (2026-12-20 fix round, reading `global-setup.ts`):
+  `scholametric_test` is dropped (`WITH (FORCE)`) and recreated fresh on EVERY single `jest`
+  invocation, not once per CI run — so rows from this file never carry over from one `pnpm test`
+  (or standalone `jest ... payment-details.e2e-spec.ts`) invocation to the next. The only real
+  effect is that rows persist for the lifetime of ONE run — if that single run's own test
+  ordering or repetition ever pushed enough rows into one school within that one invocation, the
+  paginated staff list (`GET /fees/payment-details`) or parent list (`GET /me/payment-details`)
+  could in principle need a larger `pageSize` than a test assumes. Not a cross-run accumulation
+  risk; not seen in practice.
+
+- v0.10 step 3d fix round (2026-12-20) — the eventual frontend step for `school_payment_details`
+  must render `instructions` as plain text (e.g. a `<pre>`/`white-space: pre-wrap` block, never
+  `dangerouslySetInnerHTML` or a markdown/HTML renderer). It is free-form text entered by an
+  Admin/Proprietor with a 1000-character cap and no format restriction at the DTO/DB layer, so
+  rendering it as anything other than plain text would be an XSS risk the backend does not
+  guard against.
 
 ## 2026-12-14 — a stuck jest process and a rejected hypothesis: NOT two overlapping e2e runs
 While verifying `payments-property.e2e-spec.ts`'s new seeded PRNG (an UNREQUESTED extra check,

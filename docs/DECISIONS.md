@@ -10275,5 +10275,7 @@ snapshots of the values a `PATCH` just superseded).
 
 **Mutation check** (the row lock, `FOR UPDATE` in `updatePaymentDetail`): removing it made
 the deterministic concurrency test fail every run (PATCH B read PATCH A's PRE-update value
-instead of its committed one — 1/1 mutated failed); restoring it passed again (1/1 restored
-passed), confirmed `git diff`-clean before amending, per CLAUDE.md §7 item 8.
+instead of its committed one — 3/3 mutated runs failed); restoring it passed again (4/4
+restored runs passed), confirmed `git diff`-clean before amending, per CLAUDE.md §7 item 8.
+(2026-12-20 fix round: redone at the required 3-mutated/4-restored counts; the original
+build's 1/1 count did not meet CLAUDE.md's own discipline.)
