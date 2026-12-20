@@ -125,6 +125,36 @@
     retry, has not recurred since, and was never reproduced closely enough to pin an exact
     cause. Logged here unexplained rather than guessed at.
 
+- v0.10 step 3d (2026-12-20) — nothing alerts anyone when a school's payment detail changes
+  (bank name/account number/instructions), beyond the audit trail itself being readable by an
+  Admin/Proprietor who goes looking. A changed account number shown to parents is exactly the
+  kind of fraud-risk event a notification (email/SMS to other admins, or a banner) would catch
+  faster than someone noticing in `GET .../history`. Not built here — no notification
+  infrastructure exists yet in this codebase for anything.
+
+- v0.10 step 3d (2026-12-20) — a confirmed `payment_notices` row (and the `PAYMENT` ledger
+  entry it becomes) records no link to WHICH `school_payment_details` row the parent actually
+  paid into — there is no FK between the two tables at all. If a school ever has multiple
+  active accounts and needs to reconcile "which published account did this transfer actually
+  land in," that information doesn't exist anywhere in this schema today. Not built here: v0.10
+  step 3c's `PaymentNotice`/`LedgerEntry` shapes were finalized before step 3d existed, and nothing
+  in the spec asked for this link yet.
+
+- v0.10 step 3d (2026-12-20) — `school_payment_details`/`school_payment_detail_history` have no
+  delete path, by design, and the history table's own triggers block even a raw-SQL `DELETE`
+  against it unconditionally (see `docs/DECISIONS.md`, 2026-12-20). Because
+  `school_payment_detail_history.paymentDetailId` is `onDelete: Restrict`, a detail that was
+  ever `PATCH`ed can never be removed either, through any path. `payment-details.e2e-spec.ts`
+  therefore makes no attempt to clean up rows it creates (every label is a fresh `randomUUID()`,
+  so nothing collides across runs). This is CI-safe (`global-setup.ts` drops and recreates
+  `scholametric_test` on every run) but means a LOCAL test database accumulates a few rows in
+  both tables every time this file runs. The accumulation is harmless on its own, but the
+  staff list (`GET /fees/payment-details`) and the parent list (`GET /me/payment-details`) are
+  both paginated — after enough accumulated local runs (likely hundreds, given a handful of
+  rows per run), a test asserting "my own row is on this page" could in principle need a larger
+  `pageSize` than it does today, or start failing. If that is ever seen locally, reset the local
+  test database (or just the two tables) rather than debugging the test logic.
+
 ## 2026-12-14 — a stuck jest process and a rejected hypothesis: NOT two overlapping e2e runs
 While verifying `payments-property.e2e-spec.ts`'s new seeded PRNG (an UNREQUESTED extra check,
 not part of the step 3a deliverable itself — two same-seed runs, then a different-seed run),

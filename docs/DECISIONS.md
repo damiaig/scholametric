@@ -10220,3 +10220,60 @@ sweep" rule it cited is this step's own build plan, not CLAUDE.md §8 item 7 (wh
 where scratch diffs live, unrelated); and the `payment_notices.idempotency_key` → `confirm_
 idempotency_key` rename is now pointed to from the 2026-12-17 entry above that one, where the
 column was first introduced under its original (misleading) name.
+
+## 2026-12-20 — v0.10 step 3d: school payment details, an editable table with an append-only, DB-enforced audit trail
+
+Two new tables: `school_payment_details` (editable — the first genuinely-editable table
+this fees module has added; every prior one is either append-only like `ledger_entries` or
+decided-once like `payment_notices`) and `school_payment_detail_history` (append-only
+snapshots of the values a `PATCH` just superseded).
+
+1. **No delete, ever** (confirmed) — retiring an account sets `isActive: false`; there is
+   no delete endpoint and none is planned. `createdByUserId`/`updatedByUserId`/
+   `supersededByUserId` are all `onDelete: Restrict`, same defensive-default reasoning as
+   every other append-ish table's optional-FK precedent in this module, even though no code
+   path deletes a `User` row that holds one of these roles today either.
+
+2. **History columns are named `supersededByUserId`/`supersededAt`, not `changedBy`/
+   `changedAt`** (confirmed) — the values on a history row are the OLD state; the editor
+   named by these two columns is who REPLACED them, not their "author." Worth a dedicated
+   note here because the naming reads unusually on a first pass (see `docs/API.md`'s own
+   callout on the history endpoint).
+
+3. **The history table's append-only guarantee is a hard DB constraint, not a backstop**
+   (confirmed) — two triggers (`school_payment_detail_history_no_mutation_trg` for
+   `UPDATE`/`DELETE`, `..._no_truncate_trg` for `TRUNCATE`, migration `20261220075756`,
+   same two-trigger shape as `ledger_entries`' own append-only guard) reject every
+   mutation outright, with **no** exception carved out the way `payment_notices`' own guard
+   trigger allows exactly one PENDING→decided transition. This is deliberately stronger than
+   "the service never calls `.update()`/`.delete()` against it" — no code path, present or
+   future, can mutate a row here once written. Direct consequence, noted for whoever next
+   touches this table's own tests: a detail that was ever `PATCH`ed can never be deleted
+   either, since `school_payment_detail_history.paymentDetailId` is `onDelete: Restrict` and
+   the history row itself cannot be removed to unblock it — `payment-details.e2e-spec.ts`'s
+   `afterAll` deliberately does not attempt to clean up either table; every test uses a
+   fresh `randomUUID()`-based label so nothing ever collides across runs.
+
+4. **No-op PATCH writes nothing at all** (confirmed) — if every field, merged with the row's
+   CURRENT values (read fresh, under the row lock), is identical to what's already stored,
+   `updatePaymentDetail` writes no history row, no update, and tags the response
+   `SKIP_AUDIT` (same convention as every other idempotent-replay path in this module) so no
+   `audit_logs` row is written either — `200` + `Idempotent-Replayed: true`, nothing new
+   happened. An empty body (no fields at all) is checked separately, before the lock, as a
+   plain `400` — a different case from "fields present but unchanged."
+
+5. **No optimistic locking** (confirmed, Q4) — a `PATCH` is last-writer-wins, serialized only
+   against ANOTHER concurrent `PATCH` of the SAME row via a plain `SELECT ... FOR UPDATE`
+   (no new advisory lock — same mechanism `confirmPaymentNotice`'s own notice-row lock
+   uses). The full OLD state is always captured in history regardless of who wins, so a
+   lost-update is never silent even though it is possible.
+
+6. **`accountNumber` is free text, not a strict NUBAN** (confirmed, Q3) — trimmed, 6-34
+   characters, letters/digits/spaces/hyphens, mirrored by a DB `CHECK`. Chosen over a strict
+   10-digit-only rule so a longer IBAN fits without a future schema change, since v0.10
+   never names NUBAN specifically.
+
+**Mutation check** (the row lock, `FOR UPDATE` in `updatePaymentDetail`): removing it made
+the deterministic concurrency test fail every run (PATCH B read PATCH A's PRE-update value
+instead of its committed one — 1/1 mutated failed); restoring it passed again (1/1 restored
+passed), confirmed `git diff`-clean before amending, per CLAUDE.md §7 item 8.

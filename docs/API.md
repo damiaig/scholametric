@@ -3073,13 +3073,14 @@ no separate parent-only method, matching Homework's own precedent. **Response `2
 
 ---
 
-## Fees (v0.10 steps 1-3c, SPEC_V0.10.md §3/§4/§5/§6)
+## Fees (v0.10 steps 1-3d, SPEC_V0.10.md §3/§4/§5/§6)
 
-Module `fees` (plus two parent-facing routes under `me`). Step 1: schedules + the
+Module `fees` (plus three parent-facing routes under `me`). Step 1: schedules + the
 Bursar's own student lookup. Step 2: charge generation and the ledger (adjustments,
 balance/FIFO read). Step 3a: payments, receipt numbering, and the reversal endpoint
 (PAYMENT and ADJUSTMENT only). Step 3b: refunds, and the REFUND branch of the reversal
-endpoint. Step 3c: payment notices. Plans and reports land in Steps 4-5. See
+endpoint. Step 3c: payment notices. Step 3d: school payment details (this school's own
+bank account(s) for parent transfers). Plans and reports land in Steps 4-5. See
 `PATCH /students/:id/residency` and `PATCH /schools/:id/has-boarding` above, both part
 of Step 1.
 
@@ -3449,6 +3450,96 @@ until the first commits, then re-evaluates the `WHERE` clause against the now-cu
 row and matches nothing. A `BEFORE UPDATE` guard trigger (`payment_notices_no_redecision_trg`,
 migration `20261217090759`) backstops any future write that forgets this `WHERE`
 clause — not load-bearing for this method's own correctness.
+
+### `GET /fees/payment-details?page=&pageSize=` (v0.10 step 3d, SPEC_V0.10.md §4/§5/§6)
+
+`PROPRIETOR`, `SCHOOL_ADMIN`, or `BURSAR` — same tier as the ledger/schedule reads
+elsewhere in this module. Every row for this school, **active and inactive** (staff
+need to see a retired account to reactivate or review it) — ordered active-first, then
+alphabetically by `label`; this is a small, hand-managed list, not a work queue, so
+there's no "oldest first" reasoning to apply here. **Response `200`**:
+`{ items: SchoolPaymentDetailRecord[], total, page, pageSize }`, each item
+`{ id, label, bankName, accountName, accountNumber, instructions, isActive,
+createdByUserId, updatedByUserId, createdAt, updatedAt }`.
+
+### `POST /fees/payment-details` (v0.10 step 3d)
+
+`PROPRIETOR`/`SCHOOL_ADMIN` only. Body: `{ label, bankName, accountName, accountNumber,
+instructions?, isActive? }`. `label` ≤ 60 chars, `bankName` ≤ 100, `accountName` ≤ 150,
+`instructions` ≤ 1000 — all non-blank after trimming where required (`instructions` is
+optional; blank/whitespace-only is stored as `null`). `accountNumber` is **free text**,
+not a strict 10-digit NUBAN (decided 2026-12-20, so a longer IBAN fits too for a future
+international school): trimmed, 6-34 characters, letters/digits/spaces/hyphens only —
+mirrored exactly by a DB `CHECK` (migration `20261220075756`). `isActive` defaults
+`true` — "publishing" is just an ordinary create with `isActive: true`, not a separate
+draft/publish workflow; pass `isActive: false` to prepare an account hidden before its
+first real use. `409` ("An active payment detail with this label already exists.") if
+another **active** row in this school already holds the same `label` — a partial unique
+index on `(school_id, label) WHERE is_active`, not just application logic; the same
+label is fine across two different schools, or against an inactive row. Writes an
+`audit_logs` row (`"schoolPaymentDetail"`/`"create"`).
+
+### `PATCH /fees/payment-details/:id` (v0.10 step 3d)
+
+`PROPRIETOR`/`SCHOOL_ADMIN` only. Body: every field optional (`label`, `bankName`,
+`accountName`, `accountNumber`, `instructions`, `isActive`) — a genuine partial update,
+**last-writer-wins, no optimistic locking** (decided 2026-12-20: concurrent edits are
+serialized by the row lock below, not rejected for being "stale"). `400` on an entirely
+empty body — at least one field must be provided. `instructions` is **nullable** here,
+unlike `POST`: sending `null` (or a blank string, which transforms to `null`) explicitly
+**clears** it; omitting the key leaves it unchanged. `404` if the detail doesn't exist in
+this school (cross-tenant included). `409` on a label collision, same partial unique
+index as `POST` — covers both renaming an active row into a taken label and reactivating
+(`isActive: true`) an inactive row into one.
+
+**A PATCH that changes nothing is a no-op**: if every field, merged with the row's
+current values, matches exactly what's already stored, nothing is written at all — no
+history row (see below), no `audit_logs` row (tagged `SKIP_AUDIT`, same convention as
+every other idempotent-replay path in this module), just a `200` + `Idempotent-Replayed:
+true` echoing the unchanged record.
+
+**One transaction**: `SELECT ... FOR UPDATE` the target row (a plain row lock, same
+mechanism `POST .../confirm`'s own notice-row lock uses — no new advisory lock needed),
+read it fresh, compute the merged values and compare to current, and — only if something
+actually changed — insert the `school_payment_detail_history` snapshot of the **old**
+values, then apply the update, same transaction. A `409` on the update (the label unique
+index) rolls back the **whole** transaction, so a **failed** PATCH never leaves a history
+row behind either. **Response**: `200` (PATCH already defaults to `200`, no `@HttpCode`
+needed) with the updated `SchoolPaymentDetailRecord`. Writes an `audit_logs` row
+(`"schoolPaymentDetail"`/`"update"`) on a real change only.
+
+### `GET /fees/payment-details/:id/history?page=&pageSize=` (v0.10 step 3d)
+
+`PROPRIETOR`/`SCHOOL_ADMIN` only — one tier narrower than the list above (Bursar reads
+the live list, not the audit trail). `404` if the detail doesn't exist in this school.
+**Response `200`**: `{ items: SchoolPaymentDetailHistoryRecord[], total, page, pageSize
+}`, newest change first (`supersededAt desc`). Each item
+`{ id, paymentDetailId, label, bankName, accountName, accountNumber, instructions,
+isActive, supersededByUserId, supersededAt }` — these are the values the detail **used
+to say immediately BEFORE** the edit named by `supersededByUserId`/`supersededAt`; that
+column pair names the **editor and moment of the change that made these values stale**,
+not this row's own "author" in the usual sense (worth calling out since the naming
+reads unusually at first: a row here is never self-describing who "wrote" it, only who
+**replaced** it).
+
+**Append-only, enforced by the DB, not just by never calling `.update()`/`.delete()`**:
+two triggers (`school_payment_detail_history_no_mutation_trg`,
+`school_payment_detail_history_no_truncate_trg`, migration `20261220075756`) reject
+every `UPDATE`, `DELETE`, and `TRUNCATE` against this table outright, with no exception
+for an already-decided-non-pending state check the way `payment_notices`' own guard
+trigger has one — there is no code path, present or future, meant to ever mutate a row
+here once written (decided 2026-12-20).
+
+### `GET /me/payment-details?page=&pageSize=` (v0.10 step 3d)
+
+`PARENT` only. **Active rows only** ("parents see all active ones" — SPEC_V0.10.md §4)
+— no `childId` in the path, unlike every other `/me/children/...` fees route: this is
+**school-wide**, not per-child, resolved from the caller's own JWT-scoped school.
+**Response `200`**: `{ items: SchoolPaymentDetailParentRecord[], total, page, pageSize
+}`, each item `{ id, label, bankName, accountName, accountNumber, instructions }` —
+deliberately omits `isActive` (every row returned here already is active, so the flag
+is redundant) and `createdByUserId`/`updatedByUserId` (staff-only, same "parent view
+hides staff-only fields" precedent as `PaymentNoticeRecord`).
 
 ---
 
