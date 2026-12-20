@@ -1757,10 +1757,15 @@ model SchoolPaymentDetail {
   bankName        String   @map("bank_name")
   accountName     String   @map("account_name")
   // Free text, not a strict 10-digit NUBAN (decided 2026-12-20): trimmed,
-  // 6-34 characters, letters/digits/spaces/hyphens only — a raw CHECK
-  // mirrors this exactly (migration SQL). Covers a NUBAN and a longer
-  // IBAN alike, for a future international school, without a schema
-  // change either way.
+  // 6-34 characters, letters/digits/spaces/hyphens only, AND at least 6
+  // of those characters must be a letter or digit (fix round, same day,
+  // migration 20261220082124 — closes a gap the shape rule alone left:
+  // "------"/"- - - - -" are 6-34 chars of valid charset with zero real
+  // content). A raw CHECK mirrors both rules exactly (migration SQL,
+  // original shape in 20261220075756, the alphanumeric-count clause
+  // added by 20261220082124). Covers a NUBAN and a longer IBAN alike,
+  // for a future international school, without a schema change either
+  // way.
   accountNumber   String   @map("account_number")
   instructions    String?
   isActive        Boolean  @default(true) @map("is_active")
@@ -1774,10 +1779,12 @@ model SchoolPaymentDetail {
   updatedByUser User                         @relation("SchoolPaymentDetailUpdatedBy", fields: [updatedByUserId], references: [id], onDelete: Restrict)
   history       SchoolPaymentDetailHistory[]
 
-  // Raw SQL in this model's migration (--create-only, reviewed, per
+  // Raw SQL in this model's migrations (--create-only, reviewed, per
   // CLAUDE.md §5): the shape CHECK (non-blank + length caps on label/
-  // bank_name/account_name; the account_number charset/length regex;
-  // instructions length cap) and a PARTIAL unique index on
+  // bank_name/account_name; the account_number charset/length regex,
+  // plus its minimum-alphanumeric-count clause added by the fix round,
+  // migration 20261220082124; instructions length cap) and a PARTIAL
+  // unique index on
   // (school_id, label) WHERE is_active = true — Prisma's DSL can't
   // express a partial index, same precedent as every is_current/
   // is_primary partial unique elsewhere in this file. A create or a
