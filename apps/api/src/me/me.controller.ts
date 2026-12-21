@@ -12,6 +12,7 @@ import { MarkHomeworkDoneDto } from "../homework/dto/mark-homework-done.dto";
 import { RequestUploadUrlDto } from "../homework/dto/request-upload-url.dto";
 import { CommitFileDto } from "../homework/dto/commit-file.dto";
 import { CreatePaymentNoticeDto } from "../fees/dto/create-payment-notice.dto";
+import { CreatePlanSelectionDto } from "../fees/dto/create-plan-selection.dto";
 import { PaginationQueryDto } from "../common/pagination/pagination-query.dto";
 import { MeService } from "./me.service";
 
@@ -315,5 +316,38 @@ export class MeController {
   @Get("payment-details")
   myPaymentDetails(@Query() query: PaginationQueryDto) {
     return this.meService.getMyPaymentDetails(query);
+  }
+
+  // v0.10 step 4 (SPEC_V0.10.md §4/§5) — same school-wide shape as
+  // myPaymentDetails above: the offered plan list isn't per-child.
+  @Roles(UserRole.PARENT)
+  @Get("payment-plans")
+  myPaymentPlans(@Query() query: PaginationQueryDto) {
+    return this.meService.getMyPaymentPlans(query);
+  }
+
+  // Content-idempotent (MeService.createChildPlanSelection ->
+  // FeesService.createPlanSelection): the same student+term+plan while
+  // a REQUESTED row is already open replays it, 201 + Idempotent-
+  // Replayed, same contract as createChildPaymentNotice above.
+  @Roles(UserRole.PARENT)
+  @Post("children/:childId/fees/plan-requests")
+  async createChildPlanSelection(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param("childId", ParseUUIDPipe) childId: string,
+    @Body() dto: CreatePlanSelectionDto,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const { record, replayed } = await this.meService.createChildPlanSelection(user, childId, dto);
+    if (replayed) {
+      res.setHeader("Idempotent-Replayed", "true");
+    }
+    return record;
+  }
+
+  @Roles(UserRole.PARENT)
+  @Get("children/:childId/fees/plan-requests")
+  childPlanSelections(@CurrentUser() user: AuthenticatedUser, @Param("childId", ParseUUIDPipe) childId: string, @Query() query: PaginationQueryDto) {
+    return this.meService.listChildPlanSelections(user.userId, childId, query);
   }
 }

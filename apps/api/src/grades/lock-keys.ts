@@ -105,3 +105,32 @@ export function receiptCounterLockKey(schoolId: string): string {
 export function paymentReferenceLockKey(schoolId: string, normalizedReference: string): string {
   return `fees:payment-reference:${schoolId}:${normalizedReference}`;
 }
+
+// v0.10 step 4 (SPEC_V0.10.md §4/§5, 2026-12-21) — two MORE fees
+// resources, both entirely disjoint from the three above and from each
+// other (neither is ever acquired in combination with studentLockKey/
+// receiptCounterLockKey/paymentReferenceLockKey, so there is no new
+// cross-resource ordering to add to the list at the top of this file):
+//
+//   1. The plan row's own lock (FOR SHARE when creating a
+//      StudentPlanSelection, FOR UPDATE when FeesService.updatePlan
+//      touches `parts`) — a REAL row lock via raw SQL, like
+//      PaymentNotice's own SELECT ... FOR UPDATE, not an advisory key,
+//      so there is no builder function for it here. Guards the race
+//      between "a plan has zero selections, so its parts are still
+//      editable" and "a brand-new selection is being created against
+//      this plan right now" — see PaymentPlan's schema comment. FOR
+//      SHARE holders never block each other, only a concurrent FOR
+//      UPDATE; a FOR UPDATE holder blocks every other acquirer (FOR
+//      SHARE or FOR UPDATE) until it commits or rolls back.
+//   2. planDefaultLockKey below — taken ONLY when a PATCH sets
+//      isDefault: true, around the unset-old/set-new pair (same
+//      unsetThenSet shape as TermsService's isCurrent handling). If a
+//      single PATCH touches BOTH `parts` and `isDefault: true` at once,
+//      the plan row lock above is acquired FIRST, this one second —
+//      fixed order, never reversed; no other code path acquires either
+//      in combination with the other in the opposite order, so there is
+//      no deadlock to reason about between them.
+export function planDefaultLockKey(schoolId: string): string {
+  return `fees:plan-default:${schoolId}`;
+}

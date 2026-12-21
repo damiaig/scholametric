@@ -26,9 +26,10 @@ import { LessonService } from "../lessons/lesson.service";
 import type { StudentLessonListResponse } from "@scholametric/shared";
 import { FeesService } from "../fees/fees.service";
 import type { CreatePaymentNoticeDto } from "../fees/dto/create-payment-notice.dto";
+import type { CreatePlanSelectionDto } from "../fees/dto/create-plan-selection.dto";
 import type { PaginationQueryDto } from "../common/pagination/pagination-query.dto";
 import type { Paginated } from "../common/pagination/paginate";
-import type { PaymentNoticeRecord, SchoolPaymentDetailParentRecord } from "@scholametric/shared";
+import type { PaymentNoticeRecord, PaymentPlanParentRecord, SchoolPaymentDetailParentRecord, StudentPlanSelectionRecord } from "@scholametric/shared";
 
 export interface MyClassTeacherOfEntry {
   classArmId: string;
@@ -535,6 +536,29 @@ export class MeService {
   // caller's own JWT), the same source every other method on it uses.
   async getMyPaymentDetails(query: PaginationQueryDto): Promise<Paginated<SchoolPaymentDetailParentRecord>> {
     return this.feesService.listActivePaymentDetailsForParent(query);
+  }
+
+  // GET /me/payment-plans (SPEC_V0.10.md §4/§5) — same school-wide, no
+  // childId/assertChildBelongsToCaller shape as getMyPaymentDetails
+  // above: the offered plan list isn't per-child.
+  async getMyPaymentPlans(query: PaginationQueryDto): Promise<Paginated<PaymentPlanParentRecord>> {
+    return this.feesService.listActivePlansForParent(query);
+  }
+
+  // POST /me/children/:childId/fees/plan-requests (SPEC_V0.10.md §5) —
+  // same assertChildBelongsToCaller-first shape as createChildPaymentNotice.
+  async createChildPlanSelection(
+    user: AuthenticatedUser,
+    childId: string,
+    dto: CreatePlanSelectionDto,
+  ): Promise<{ record: StudentPlanSelectionRecord; replayed: boolean }> {
+    await this.assertChildBelongsToCaller(user.userId, childId);
+    return this.feesService.createPlanSelection(childId, dto, user);
+  }
+
+  async listChildPlanSelections(userId: string, childId: string, query: PaginationQueryDto): Promise<Paginated<StudentPlanSelectionRecord>> {
+    await this.assertChildBelongsToCaller(userId, childId);
+    return this.feesService.listPlanSelectionsForStudent(childId, query);
   }
 
   // Reuses the same class-teacher/subject-teacher join shape as

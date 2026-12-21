@@ -482,3 +482,116 @@ export interface SchoolPaymentDetailHistoryRecord {
   supersededByUserId: string;
   supersededAt: string;
 }
+
+// v0.10 step 4 (SPEC_V0.10.md §4/§5) — payment plans. A plan never
+// changes what is owed, only when parts of it fall due — parts carry
+// basis points and a day offset, never kobo (see apps/api's
+// plan-math.ts). Max 12 parts per plan (app-level, DTO-enforced); the
+// parts of a plan must sum to EXACTLY 10000, checked in FeesService
+// inside the same transaction that writes them, not by a DB trigger
+// (docs/DECISIONS.md explains why this one invariant doesn't get the
+// same DB backstop every other money rule in this module has).
+export const MAX_PAYMENT_PLAN_NAME_LENGTH = 60;
+export const MAX_PAYMENT_PLAN_PARTS = 12;
+export const PAYMENT_PLAN_TOTAL_BASIS_POINTS = 10_000;
+
+export const paymentPlanPartInputSchema = z.object({
+  shareBasisPoints: z.number().int().positive().max(PAYMENT_PLAN_TOTAL_BASIS_POINTS),
+  dueOffsetDays: z.number().int().min(0),
+});
+export type PaymentPlanPartInput = z.infer<typeof paymentPlanPartInputSchema>;
+
+export const createPaymentPlanSchema = z.object({
+  name: z.string().trim().min(1, "A plan name is required.").max(MAX_PAYMENT_PLAN_NAME_LENGTH),
+  isDefault: z.boolean().optional(),
+  isActive: z.boolean().optional(),
+  parts: z
+    .array(paymentPlanPartInputSchema)
+    .min(1, "At least one part is required.")
+    .max(MAX_PAYMENT_PLAN_PARTS, `At most ${MAX_PAYMENT_PLAN_PARTS} parts are allowed.`)
+    .refine(
+      (parts) => parts.reduce((sum, p) => sum + p.shareBasisPoints, 0) === PAYMENT_PLAN_TOTAL_BASIS_POINTS,
+      "The parts' shares must add up to exactly 10000 basis points (100%).",
+    ),
+});
+export type CreatePaymentPlanInput = z.infer<typeof createPaymentPlanSchema>;
+
+// `parts`, if present, wholesale-replaces the plan's existing parts —
+// only reachable while the plan has zero selections referencing it
+// (FeesService.updatePlan, under a row lock); otherwise a 409. isActive:
+// false is rejected (409) while isDefault is still true on this same
+// plan — the default must move to another plan first.
+export const updatePaymentPlanSchema = z
+  .object({
+    name: z.string().trim().min(1).max(MAX_PAYMENT_PLAN_NAME_LENGTH).optional(),
+    isDefault: z.boolean().optional(),
+    isActive: z.boolean().optional(),
+    parts: z
+      .array(paymentPlanPartInputSchema)
+      .min(1, "At least one part is required.")
+      .max(MAX_PAYMENT_PLAN_PARTS, `At most ${MAX_PAYMENT_PLAN_PARTS} parts are allowed.`)
+      .refine(
+        (parts) => parts.reduce((sum, p) => sum + p.shareBasisPoints, 0) === PAYMENT_PLAN_TOTAL_BASIS_POINTS,
+        "The parts' shares must add up to exactly 10000 basis points (100%).",
+      )
+      .optional(),
+  })
+  .refine((data) => Object.values(data).some((v) => v !== undefined), { message: "At least one field must be provided." });
+export type UpdatePaymentPlanInput = z.infer<typeof updatePaymentPlanSchema>;
+
+export interface PaymentPlanPartRecord {
+  id: string;
+  position: number;
+  shareBasisPoints: number;
+  dueOffsetDays: number;
+}
+
+export interface PaymentPlanRecord {
+  id: string;
+  name: string;
+  isDefault: boolean;
+  isActive: boolean;
+  parts: PaymentPlanPartRecord[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+// Trimmed shape for a parent choosing a plan (GET /me/payment-plans) —
+// no isDefault/created/updated (staff-only context), same "parent view
+// hides staff-only fields" precedent as every other /me/... read here.
+export interface PaymentPlanParentRecord {
+  id: string;
+  name: string;
+  parts: PaymentPlanPartRecord[];
+}
+
+export type StudentPlanSelectionStatus = "REQUESTED" | "APPROVED" | "REJECTED";
+
+export const createPlanSelectionSchema = z.object({
+  termId: z.string().uuid(),
+  planId: z.string().uuid(),
+  note: z.string().trim().max(500).optional(),
+});
+export type CreatePlanSelectionInput = z.infer<typeof createPlanSelectionSchema>;
+
+export const decidePlanSelectionSchema = z.object({
+  status: z.enum(["APPROVED", "REJECTED"]),
+  note: z.string().trim().max(500).optional(),
+});
+export type DecidePlanSelectionInput = z.infer<typeof decidePlanSelectionSchema>;
+
+export interface StudentPlanSelectionRecord {
+  id: string;
+  studentId: string;
+  termId: string;
+  planId: string;
+  status: StudentPlanSelectionStatus;
+  requestedByUserId: string;
+  decidedByUserId: string | null;
+  decidedAt: string | null;
+  note: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type PlanStatus = "NO_PLAN" | "ON_TRACK" | "DUE" | "OVERDUE";
