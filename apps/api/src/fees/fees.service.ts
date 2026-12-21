@@ -1895,11 +1895,16 @@ export class FeesService {
   // Item 1 fix round 2 — the FINAL merged-state check (isDefault/
   // isActive) now runs BEFORE any parts replacement, so a PATCH that
   // will be rejected for an invalid final state never mutates parts
-  // first (a 409 must never leave a partial, uncommitted-looking side
-  // effect behind — moot inside one transaction since nothing commits
-  // until the whole callback returns, but the ordering also means the
-  // parts-locked/selection-count query below never runs needlessly on a
-  // request that was always going to be rejected anyway).
+  // first. This is NOT moot: returning an Outcome value (even a
+  // rejection kind like "cannotBeInactiveDefault") is a normal return,
+  // not a thrown error, so runLockedTransaction's wrapped callback
+  // still COMMITS — under the old order (parts replaced, THEN this
+  // check), a PATCH rejected for an invalid final isDefault/isActive
+  // combination would have already committed the parts replacement
+  // before the caller ever saw the 409. Checking first means a rejected
+  // PATCH never touches parts at all, and also means the parts-locked/
+  // selection-count query below never runs needlessly on a request that
+  // was always going to be rejected anyway.
   //
   // The FINAL merged state (dto value if provided, else the row's
   // current value) can never be isDefault: true with isActive: false —

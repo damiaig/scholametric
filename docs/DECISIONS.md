@@ -10299,7 +10299,10 @@ child for a term, staff-decided).
    takes `FOR SHARE` on the same row before inserting. Lock order, when one request needs
    both this and the default-flip advisory lock: the row lock first, `planDefaultLockKey`
    second — fixed, never reversed, never combined with this module's other three advisory
-   keys (`lock-keys.ts`).
+   keys (`lock-keys.ts`). **SUPERSEDED, 2026-12-21 (fix round 2, item 2)**: this order was
+   found to deadlock and was REVERSED — advisory lock first, row lock second, whenever
+   `isDefault: true`. See the 2026-12-21 "fix round 2" entry below; left as originally
+   written here since this log is append-only.
 
 3. **Deactivating a school's current default plan is blocked, not just discouraged**
    (confirmed, step 4 plan change #2) — `409` rather than silently leaving the school with
@@ -10412,8 +10415,12 @@ dropped afterward.
 
 1. `updatePlan`'s final-state check (`finalIsDefault && !finalIsActive` → 409) now runs
    BEFORE any `parts` replacement, not after — a PATCH that will be rejected for an
-   invalid final state never mutates parts first. Tested: `{parts:[new], isDefault:true}`
-   on an inactive plan → 409, parts unchanged in the DB.
+   invalid final state never mutates parts first. This was a real, persisted bug under
+   the old order, not a cosmetic one: returning a rejection `Outcome` is a normal return
+   from `runLockedTransaction`'s callback, not a thrown error, so the transaction still
+   COMMITS — the old order would have committed the parts replacement before the caller
+   ever saw the 409. Tested: `{parts:[new], isDefault:true}` on an inactive plan → 409,
+   parts unchanged in the DB.
 
 2. Lock order for `updatePlan`'s `isDefault: true` branch REVERSED: the `planDefaultLockKey`
    advisory lock is now acquired FIRST, the plan row's own `FOR UPDATE` SECOND — the
