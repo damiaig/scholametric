@@ -165,6 +165,9 @@ model School {
   paymentNotices            PaymentNotice[]
   schoolPaymentDetails      SchoolPaymentDetail[]
   schoolPaymentDetailHistory SchoolPaymentDetailHistory[]
+  paymentPlans              PaymentPlan[]
+  paymentPlanParts          PaymentPlanPart[]
+  studentPlanSelections     StudentPlanSelection[]
 
   @@map("schools")
 }
@@ -231,6 +234,8 @@ model User {
   paymentDetailsCreated            SchoolPaymentDetail[]      @relation("SchoolPaymentDetailCreatedBy")
   paymentDetailsUpdated            SchoolPaymentDetail[]      @relation("SchoolPaymentDetailUpdatedBy")
   paymentDetailHistorySuperseded   SchoolPaymentDetailHistory[] @relation("SchoolPaymentDetailHistorySupersededBy")
+  planSelectionsRequested          StudentPlanSelection[]      @relation("PlanSelectionRequestedBy")
+  planSelectionsDecided            StudentPlanSelection[]      @relation("PlanSelectionDecidedBy")
 
   @@unique([schoolId, email])
   @@unique([schoolId, username])
@@ -342,6 +347,7 @@ model Term {
   homework               Homework[]
   feeSchedules           FeeSchedule[]
   ledgerEntries          LedgerEntry[]
+  planSelections         StudentPlanSelection[]
 
   @@unique([sessionId, name])
   @@index([schoolId])
@@ -446,6 +452,7 @@ model Student {
   homeworkSubmissions    HomeworkSubmission[]
   ledgerEntries          LedgerEntry[]
   paymentNotices         PaymentNotice[]
+  planSelections         StudentPlanSelection[]
 
   @@unique([schoolId, admissionNumber])
   @@index([schoolId])
@@ -1828,4 +1835,146 @@ model SchoolPaymentDetailHistory {
 
   @@index([schoolId, paymentDetailId])
   @@map("school_payment_detail_history")
+}
+
+// v0.10 step 4 (SPEC_V0.10.md §4/§5) — a school-defined list of ways to
+// split a term's fees into due-dated parts ("Full payment", "Two
+// instalments", ...). A plan never changes what is owed — only when
+// parts of it fall due; see ledger-math.ts's own comment for why no
+// function there is touched by this step. Exactly one ACTIVE plan per
+// school may be is_default (raw partial unique index, migration SQL,
+// same precedent as Term.isCurrent/AcademicSession.isCurrent); a
+// student with no approved StudentPlanSelection for a term follows
+// whichever plan currently holds that flag — resolved live, at read
+// time, never snapshotted (see DECISIONS.md: flipping the default
+// immediately changes due dates for every student implicitly on it).
+// is_default implies is_active (raw CHECK, migration SQL) — you cannot
+// retire the default plan without first handing the flag to another
+// plan (FeesService.updatePlan rejects isActive:false while is_default
+// is still true, 409).
+//
+// Parts (below) become IMMUTABLE once any StudentPlanSelection (even
+// still REQUESTED) references this plan — a part's due date is computed
+// live from term.startsOn + dueOffsetDays, so editing it after anyone
+// has been approved (or is pending approval) would silently move a date
+// already shown to a family. A different split needs a new plan; this
+// one's parts can still be added at creation time, or while it remains
+// unreferenced. Enforced by a real row lock, not just application logic
+// — see lock-keys.ts's fees:plan namespace note and
+// FeesService.updatePlan/createPlanSelection's FOR UPDATE/FOR SHARE
+// pair on this row.
+model PaymentPlan {
+  id        String   @id @default(uuid(7)) @db.Uuid
+  schoolId  String   @map("school_id") @db.Uuid
+  name      String
+  isDefault Boolean  @default(false) @map("is_default")
+  isActive  Boolean  @default(true) @map("is_active")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  school     School                 @relation(fields: [schoolId], references: [id])
+  parts      PaymentPlanPart[]
+  selections StudentPlanSelection[]
+
+  // Partial unique index (school_id, name) WHERE is_active, raw SQL,
+  // same precedent as school_payment_details' active-label uniqueness —
+  // migration SQL, not expressible in this DSL.
+  @@index([schoolId])
+  @@map("payment_plans")
+}
+
+// amountKobo is NEVER stored here — only the basis-point share of
+// whatever a term's effective charge (chargedKobo - adjustedKobo, from
+// computeFifoTermBreakdown) turns out to be at read time. plan-math.ts's
+// computePlanPartAmounts splits a term's total by shareBasisPoints,
+// floor-dividing every part but the last, which absorbs the rounding
+// remainder — so the parts always sum to exactly the term's total, even
+// if the schedule or residency changes after the fact. The raw CHECK
+// (migration SQL) only bounds a single row's own share (0 < x <= 10000)
+// and dueOffsetDays (>= 0); that every ACTIVE part of one plan sums to
+// exactly 10000 is enforced in FeesService (re-read-and-sum inside the
+// same transaction, rolled back if not exact) — deliberately NOT a
+// deferred DB constraint trigger, see docs/DECISIONS.md for why (no raw-
+// SQL-bypass/tamper-evidence risk here unlike ledger_entries or
+// school_payment_detail_history, so the simpler app-level check is
+// proportionate). Max 12 parts per plan, also app-level.
+model PaymentPlanPart {
+  id               String   @id @default(uuid(7)) @db.Uuid
+  schoolId         String   @map("school_id") @db.Uuid
+  planId           String   @map("plan_id") @db.Uuid
+  position         Int
+  shareBasisPoints Int      @map("share_basis_points")
+  dueOffsetDays    Int      @map("due_offset_days")
+  createdAt        DateTime @default(now()) @map("created_at")
+  updatedAt        DateTime @updatedAt @map("updated_at")
+
+  school School      @relation(fields: [schoolId], references: [id])
+  // onDelete: Restrict, explicit — a part is never deleted through any
+  // path today (plans are only ever created-with-parts or left alone
+  // once referenced), but this matches every other "never actually
+  // reachable, fails cleanly instead of surfacing a confusing error if
+  // that ever changes" Restrict in this module (FeeScheduleItem,
+  // LedgerEntry's term/scheduleItem/reversesEntry).
+  plan   PaymentPlan @relation(fields: [planId], references: [id], onDelete: Restrict)
+
+  @@unique([planId, position])
+  @@index([schoolId])
+  @@map("payment_plan_parts")
+}
+
+// v0.10 step 4 (SPEC_V0.10.md §4/§5) — REQUESTED -> APPROVED or
+// REQUESTED -> REJECTED, exactly once per row, same shape as
+// PaymentNotice's PENDING -> CONFIRMED/REJECTED: an atomic conditional
+// UPDATE (`WHERE status = 'REQUESTED'`) in the service, backed by a
+// BEFORE UPDATE trigger (raw SQL, this model's migration) that
+// unconditionally rejects any update to an already-decided row. The
+// SAME trigger also blocks changing studentId/termId/planId/
+// requestedByUserId on ANY update, even one still REQUESTED — these
+// four are immutable from insert forward, no matter what (decided
+// 2026-12-21).
+//
+// "One approved selection per student and term" is a READ-TIME rule,
+// not a DB constraint: multiple historical APPROVED rows can legally
+// coexist for the same student+term (changing an approved plan mid-term
+// needs a new request+approval, and the old approved row is never
+// mutated or deleted) — the EFFECTIVE plan is always the most recent
+// APPROVED row (decidedAt desc, id desc), or the school's is_default
+// plan if none exists. A plan being deactivated after a REQUESTED
+// selection already points at it does NOT block a later APPROVE of
+// that selection (see DECISIONS.md) — deactivation only stops NEW
+// requests from choosing it.
+//
+// At most one REQUESTED (pending) row per (school, student, term) — a
+// partial unique index (raw SQL) keeps the Admin's queue unambiguous;
+// a REJECTED row never blocks a new REQUESTED one for the same
+// student+term.
+enum StudentPlanSelectionStatus {
+  REQUESTED
+  APPROVED
+  REJECTED
+}
+
+model StudentPlanSelection {
+  id                String                     @id @default(uuid(7)) @db.Uuid
+  schoolId          String                     @map("school_id") @db.Uuid
+  studentId         String                     @map("student_id") @db.Uuid
+  termId            String                     @map("term_id") @db.Uuid
+  planId            String                     @map("plan_id") @db.Uuid
+  status            StudentPlanSelectionStatus @default(REQUESTED)
+  requestedByUserId String                     @map("requested_by_user_id") @db.Uuid
+  decidedByUserId   String?                    @map("decided_by_user_id") @db.Uuid
+  decidedAt         DateTime?                  @map("decided_at")
+  note              String?
+  createdAt         DateTime                   @default(now()) @map("created_at")
+  updatedAt         DateTime                   @updatedAt @map("updated_at")
+
+  school      School      @relation(fields: [schoolId], references: [id])
+  student     Student     @relation(fields: [studentId], references: [id])
+  term        Term        @relation(fields: [termId], references: [id], onDelete: Restrict)
+  plan        PaymentPlan @relation(fields: [planId], references: [id], onDelete: Restrict)
+  requestedBy User        @relation("PlanSelectionRequestedBy", fields: [requestedByUserId], references: [id])
+  decidedBy   User?       @relation("PlanSelectionDecidedBy", fields: [decidedByUserId], references: [id])
+
+  @@index([schoolId, studentId, termId])
+  @@map("student_plan_selections")
 }
