@@ -396,6 +396,19 @@ describe("Payment plans (e2e) — SPEC_V0.10.md §4/§5/§6, v0.10 step 4", () =
       expect(response.body.isDefault).toBe(false);
     });
 
+    it("fix round 2, item 1 — 409s a parts edit bundled with an invalid final isDefault/isActive combo; the parts never change", async () => {
+      const plan = await createPlanViaApi(sunriseAdminToken, { isActive: false, parts: [{ shareBasisPoints: 10_000, dueOffsetDays: 0 }] });
+      const response = await request(app.getHttpServer())
+        .patch(`/api/v1/fees/plans/${plan.body.id}`)
+        .set(auth(sunriseAdminToken))
+        .send({ isDefault: true, parts: [{ shareBasisPoints: 4_000, dueOffsetDays: 0 }, { shareBasisPoints: 6_000, dueOffsetDays: 30 }] });
+      expect(response.status).toBe(409);
+
+      const parts = await prisma.paymentPlanPart.findMany({ where: { planId: plan.body.id } });
+      expect(parts).toHaveLength(1);
+      expect(parts[0].shareBasisPoints).toBe(10_000); // unchanged — the final-state check runs before parts are ever touched
+    });
+
     it("409s renaming into, or reactivating into, an active-name collision — not a raw 500", async () => {
       const name = freshPlanName("PATCHDUP");
       await createPlanViaApi(sunriseAdminToken, { name });
@@ -554,6 +567,126 @@ describe("Payment plans (e2e) — SPEC_V0.10.md §4/§5/§6, v0.10 step 4", () =
 
       const originalDefault = await prisma.paymentPlan.findUniqueOrThrow({ where: { id: planA.body.id } });
       expect(originalDefault.isDefault).toBe(false);
+    });
+  });
+
+  describe("deterministic concurrency — plan-default lock ORDER (fix round 2, item 2)", () => {
+    let originalHook: typeof FeesService.testHookAfterPlanDefaultLockAcquired;
+
+    beforeEach(() => {
+      originalHook = FeesService.testHookAfterPlanDefaultLockAcquired;
+    });
+
+    afterEach(() => {
+      FeesService.testHookAfterPlanDefaultLockAcquired = originalHook;
+    });
+
+    it("[deterministic] advisory lock taken BEFORE the row lock — two different plans flipping default together never deadlock", async () => {
+      // planP starts as the CURRENT default — Q's own default-flip will
+      // need to unset planP's isDefault, i.e. lock planP's row, which is
+      // exactly the row P's own concurrent PATCH would otherwise already
+      // be holding under the old (row-first) order. This is the specific
+      // shape that could deadlock; see updatePlan's own doc comment.
+      const planP = await createPlanViaApi(sunriseAdminToken, { isDefault: true });
+      const planQ = await createPlanViaApi(sunriseAdminToken);
+
+      let qHeld = false;
+      FeesService.testHookAfterPlanDefaultLockAcquired = async () => {
+        if (!qHeld) {
+          qHeld = true;
+          await new Promise((resolve) => setTimeout(resolve, 400));
+        }
+      };
+
+      const qPromise = request(app.getHttpServer())
+        .patch(`/api/v1/fees/plans/${planQ.body.id}`)
+        .set(auth(sunriseAdminToken))
+        .send({ isDefault: true })
+        .then((res) => res);
+
+      const qDeadline = Date.now() + 10_000;
+      while (!qHeld && Date.now() < qDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      expect(qHeld).toBe(true);
+
+      // Sent while Q is still inside its 400ms hold: under the OLD order
+      // this PATCH would already hold planP's own row lock (taken before
+      // even attempting the advisory lock) and then block waiting on the
+      // SAME advisory lock Q holds — the deadlock. Under the fixed order
+      // it blocks on the advisory lock itself, holding no row lock yet.
+      const pPromise = request(app.getHttpServer())
+        .patch(`/api/v1/fees/plans/${planP.body.id}`)
+        .set(auth(sunriseAdminToken))
+        .send({ isDefault: true, name: freshPlanName("LOCKORDER") })
+        .then((res) => res);
+
+      const [qRes, pRes] = await Promise.all([qPromise, pPromise]);
+
+      expect(qRes.status).toBe(200);
+      expect(pRes.status).toBe(200);
+
+      const defaults = await prisma.paymentPlan.findMany({
+        where: { id: { in: [planP.body.id, planQ.body.id] }, isDefault: true },
+      });
+      expect(defaults).toHaveLength(1);
+    });
+  });
+
+  describe("deterministic concurrency — plan row lock blocks a SAME-plan PATCH (fix round 2, item 3)", () => {
+    let originalHook: typeof FeesService.testHookAfterPlanRowLockAcquired;
+
+    beforeEach(() => {
+      originalHook = FeesService.testHookAfterPlanRowLockAcquired;
+    });
+
+    afterEach(() => {
+      FeesService.testHookAfterPlanRowLockAcquired = originalHook;
+    });
+
+    it("[deterministic] PATCH A (held after acquiring the row lock) blocks PATCH B on the SAME plan; B sees A's commit and 409s", async () => {
+      const plan = await createPlanViaApi(sunriseAdminToken); // isActive: true, isDefault: false
+
+      let aEntered = false;
+      let releaseA!: () => void;
+      const aBarrier = new Promise<void>((resolve) => {
+        releaseA = resolve;
+      });
+      FeesService.testHookAfterPlanRowLockAcquired = async () => {
+        if (!aEntered) {
+          aEntered = true;
+          await aBarrier;
+        }
+      };
+
+      const aPromise = request(app.getHttpServer())
+        .patch(`/api/v1/fees/plans/${plan.body.id}`)
+        .set(auth(sunriseAdminToken))
+        .send({ isActive: false })
+        .then((res) => res);
+
+      const aDeadline = Date.now() + 10_000;
+      while (!aEntered && Date.now() < aDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      expect(aEntered).toBe(true);
+
+      // B must genuinely block on Postgres's own row lock (not just on
+      // this test's JS-level barrier) to prove the lock is real — give
+      // B's own SELECT ... FOR UPDATE time to actually reach Postgres
+      // and start waiting before A is released.
+      const bPromise = request(app.getHttpServer())
+        .patch(`/api/v1/fees/plans/${plan.body.id}`)
+        .set(auth(sunriseAdminToken))
+        .send({ isDefault: true })
+        .then((res) => res);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      releaseA();
+
+      const [aRes, bRes] = await Promise.all([aPromise, bPromise]);
+
+      expect(aRes.status).toBe(200);
+      expect(bRes.status).toBe(409); // reads A's committed isActive: false as "current" — isDefault: true + isActive: false is invalid
     });
   });
 
@@ -840,13 +973,16 @@ describe("Payment plans (e2e) — SPEC_V0.10.md §4/§5/§6, v0.10 step 4", () =
 
     describe("fix round, item 7 — the replay path retries once if the conflicting REQUESTED row vanishes before the re-read", () => {
       let originalHook: typeof FeesService.testHookAfterPlanSelectionConflictCaught;
+      let originalRetryHook: typeof FeesService.testHookBeforePlanSelectionRetryInsert;
 
       beforeEach(() => {
         originalHook = FeesService.testHookAfterPlanSelectionConflictCaught;
+        originalRetryHook = FeesService.testHookBeforePlanSelectionRetryInsert;
       });
 
       afterEach(() => {
         FeesService.testHookAfterPlanSelectionConflictCaught = originalHook;
+        FeesService.testHookBeforePlanSelectionRetryInsert = originalRetryHook;
       });
 
       it("201s (not a raw 500) when the open REQUESTED row is decided in the window between the failed insert and the re-read", async () => {
@@ -895,12 +1031,21 @@ describe("Payment plans (e2e) — SPEC_V0.10.md §4/§5/§6, v0.10 step 4", () =
           .send({ termId: sunriseTermId, planId: planA.body.id });
         expect(first.status).toBe(201);
 
+        // The sneak-in MUST happen after the re-read confirms nothing is
+        // REQUESTED (testHookBeforePlanSelectionRetryInsert), not at the
+        // earlier testHookAfterPlanSelectionConflictCaught point — a
+        // sneak-in there would be FOUND by the re-read itself and
+        // resolved by the "existing found, different plan" 409 branch,
+        // never actually reaching (or conflicting against) the retry's
+        // own insert.
         FeesService.testHookAfterPlanSelectionConflictCaught = async () => {
           const decide = await request(app.getHttpServer())
             .patch(`/api/v1/fees/plan-requests/${first.body.id}`)
             .set(auth(sunriseAdminToken))
             .send({ status: "REJECTED" });
           expect(decide.status).toBe(200);
+        };
+        FeesService.testHookBeforePlanSelectionRetryInsert = async () => {
           const sneakIn = await request(app.getHttpServer())
             .post(`/api/v1/me/children/${childId}/fees/plan-requests`)
             .set(auth(family1.parentToken))

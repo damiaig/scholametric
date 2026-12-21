@@ -220,13 +220,44 @@ export class FeesService {
   // path runs. See createPlanSelection's own call site.
   static testHookAfterPlanSelectionConflictCaught: () => Promise<void> = async () => {};
 
+  // v0.10 step 4 fix round 2 (2026-12-21, item 4) — TEST SEAM, no-op in
+  // production. Called from createPlanSelection's catch block, AFTER
+  // the re-read has found NOTHING REQUESTED for this student+term
+  // (i.e. the code is actually about to retry the insert), unlike
+  // testHookAfterPlanSelectionConflictCaught above, which fires BEFORE
+  // that re-read. A side effect injected at the EARLIER hook that
+  // creates a new REQUESTED row is found BY that re-read itself, so it
+  // resolves via the existing "existing found, different plan" 409
+  // branch and never actually reaches — let alone conflicts against —
+  // the retry's own insert. This hook is the one place a test can
+  // deterministically inject a fresh REQUESTED row into the EXACT
+  // window the retry's own insert needs to race against, to prove its
+  // own catch (not the earlier, unrelated branch) maps a second
+  // conflict to a clean 409. See createPlanSelection's own call site.
+  static testHookBeforePlanSelectionRetryInsert: () => Promise<void> = async () => {};
+
   // v0.10 step 4 — TEST SEAM, no-op in production. Called from
   // updatePlan, right after the planDefaultLockKey advisory lock
-  // (lock-keys.ts) is acquired, before the unset-old-default/set-new-
-  // default pair. Lets a test pause a "make me the default" PATCH at
-  // this exact point to observe lock-acquisition ordering. See
-  // updatePlan's own call site.
+  // (lock-keys.ts) is acquired. Fix round 2 (2026-12-21, item 2): the
+  // advisory lock is now acquired BEFORE the plan row's own FOR UPDATE
+  // (reversed from fix round 1 — see updatePlan's own doc comment and
+  // lock-keys.ts's planDefaultLockKey comment for why), so this hook now
+  // fires before the row lock too, not between it and the unset-old-
+  // default/set-new-default pair. Lets a test pause a "make me the
+  // default" PATCH at this exact point to observe lock-acquisition
+  // ordering. See updatePlan's own call site.
   static testHookAfterPlanDefaultLockAcquired: () => Promise<void> = async () => {};
+
+  // v0.10 step 4 fix round 2 (2026-12-21, item 3) — TEST SEAM, no-op in
+  // production. Called from updatePlan, right after the plan row's own
+  // SELECT ... FOR UPDATE is granted, on EVERY updatePlan path (whether
+  // or not dto.isDefault is set — this is the ONE call site, reached by
+  // every PATCH). Lets a test pause a PATCH mid-transaction, WHILE it
+  // still holds the row lock, to prove a concurrent PATCH of the SAME
+  // plan genuinely blocks on it and then reads THIS PATCH's committed
+  // result as its own "current" state, rather than racing past it. See
+  // updatePlan's own call site.
+  static testHookAfterPlanRowLockAcquired: () => Promise<void> = async () => {};
 
   // v0.10 step 4 — TEST SEAM, no-op in production. Called from
   // createPlan/updatePlan's isDefault branch, BEFORE the
@@ -1835,14 +1866,40 @@ export class FeesService {
 
   // PATCH /fees/plans/:id (SPEC_V0.10.md §4/§5) — every field optional,
   // last-writer-wins. The plan row's own FOR UPDATE lock (lock-keys.ts's
-  // fees:plan namespace note) is now taken UNCONDITIONALLY, before even
-  // checking `parts` — fix round, 2026-12-21: the OLD code only locked
+  // fees:plan namespace note) is taken UNCONDITIONALLY, before even
+  // checking `parts` — fix round 1, 2026-12-21: the OLD code only locked
   // when `parts` was present, so the "is the FINAL isDefault/isActive
   // combination valid" check below read `current.isDefault` via a plain,
   // unlocked `findUniqueOrThrow` and had a real (if low-probability,
   // admin-only) race — see docs/DECISIONS.md, 2026-12-21, for the
-  // superseded note. Taken FIRST, before the planDefaultLockKey advisory
-  // lock below, fixed order, never reversed.
+  // superseded note.
+  //
+  // Lock ORDER, fix round 2 (2026-12-21, item 2) — REVERSED from fix
+  // round 1: when dto.isDefault === true, the planDefaultLockKey
+  // advisory lock (lock-keys.ts) is now taken FIRST, before this row
+  // lock, not after. Fix round 1's order (row first, then advisory)
+  // could deadlock two concurrent default-flip PATCHes on two DIFFERENT
+  // plans P and Q where P is the CURRENT default: PATCH Q locks row Q,
+  // then acquires the advisory lock, then tries to unset P's isDefault
+  // (needs to lock row P) — while PATCH P has already locked row P
+  // (taken first, under the old order) and is itself blocked waiting on
+  // the SAME advisory lock (held by Q). Q waits on P's row; P waits on
+  // Q's advisory lock — a genuine Postgres deadlock (40P01), not merely
+  // slow. Taking the advisory lock first closes this: neither PATCH can
+  // touch ANY row lock until it holds the single, per-school advisory
+  // lock, so the two sequences fully serialize and can never form a
+  // cycle. See lock-keys.ts's planDefaultLockKey comment and
+  // docs/DECISIONS.md for the full account. testHookAfterPlanRowLockAcquired
+  // fires right after the row lock, on EVERY path (isDefault or not).
+  //
+  // Item 1 fix round 2 — the FINAL merged-state check (isDefault/
+  // isActive) now runs BEFORE any parts replacement, so a PATCH that
+  // will be rejected for an invalid final state never mutates parts
+  // first (a 409 must never leave a partial, uncommitted-looking side
+  // effect behind — moot inside one transaction since nothing commits
+  // until the whole callback returns, but the ordering also means the
+  // parts-locked/selection-count query below never runs needlessly on a
+  // request that was always going to be rejected anyway).
   //
   // The FINAL merged state (dto value if provided, else the row's
   // current value) can never be isDefault: true with isActive: false —
@@ -1871,13 +1928,26 @@ export class FeesService {
 
     try {
       const outcome = await runLockedTransaction(this.prisma, async (tx): Promise<Outcome> => {
+        if (dto.isDefault === true) {
+          await FeesService.testHookBeforePlanDefaultLockAttempt();
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${planDefaultLockKey(schoolId)}))`;
+          await FeesService.testHookAfterPlanDefaultLockAcquired();
+        }
+
         const rows = await tx.$queryRaw<{ isDefault: boolean; isActive: boolean }[]>`
           SELECT is_default AS "isDefault", is_active AS "isActive" FROM payment_plans
           WHERE id = ${id}::uuid AND school_id = ${schoolId}::uuid FOR UPDATE
         `;
+        await FeesService.testHookAfterPlanRowLockAcquired();
         const current = rows[0];
         if (!current) {
           return { kind: "notFound" };
+        }
+
+        const finalIsActive = dto.isActive ?? current.isActive;
+        const finalIsDefault = dto.isDefault ?? current.isDefault;
+        if (finalIsDefault && !finalIsActive) {
+          return { kind: "cannotBeInactiveDefault" };
         }
 
         if (dto.parts) {
@@ -1897,16 +1967,7 @@ export class FeesService {
           });
         }
 
-        const finalIsActive = dto.isActive ?? current.isActive;
-        const finalIsDefault = dto.isDefault ?? current.isDefault;
-        if (finalIsDefault && !finalIsActive) {
-          return { kind: "cannotBeInactiveDefault" };
-        }
-
         if (dto.isDefault === true) {
-          await FeesService.testHookBeforePlanDefaultLockAttempt();
-          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${planDefaultLockKey(schoolId)}))`;
-          await FeesService.testHookAfterPlanDefaultLockAcquired();
           await tx.paymentPlan.updateMany({ where: forSchool(schoolId, { isDefault: true, NOT: { id } }), data: { isDefault: false } });
         }
 
@@ -2075,6 +2136,16 @@ export class FeesService {
       // raw 500. If the retry ALSO conflicts (a genuinely new
       // REQUESTED row won the race in between), give up with a clean
       // 409 instead of looping.
+      //
+      // Fix round 2 (2026-12-21, item 5) — accepted: this also covers a
+      // same-plan double-click where the FIRST click's row is decided in
+      // this exact window and a THIRD, unrelated request for the SAME
+      // plan wins the retry's own race. The retry then conflicts against
+      // that new row rather than finding nothing, so the double-clicker
+      // gets a plain 409, not a replay — correct (there is no longer any
+      // REQUESTED row that is "theirs" to replay), if occasionally
+      // surprising to a user who only ever intended one request.
+      await FeesService.testHookBeforePlanSelectionRetryInsert();
       try {
         const retried = await attemptInsert();
         return { record: toParentSelectionRecord(retried), replayed: false };

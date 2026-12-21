@@ -113,24 +113,42 @@ export function paymentReferenceLockKey(schoolId: string, normalizedReference: s
 // cross-resource ordering to add to the list at the top of this file):
 //
 //   1. The plan row's own lock (FOR SHARE when creating a
-//      StudentPlanSelection, FOR UPDATE when FeesService.updatePlan
-//      touches `parts`) — a REAL row lock via raw SQL, like
-//      PaymentNotice's own SELECT ... FOR UPDATE, not an advisory key,
-//      so there is no builder function for it here. Guards the race
-//      between "a plan has zero selections, so its parts are still
-//      editable" and "a brand-new selection is being created against
-//      this plan right now" — see PaymentPlan's schema comment. FOR
-//      SHARE holders never block each other, only a concurrent FOR
-//      UPDATE; a FOR UPDATE holder blocks every other acquirer (FOR
-//      SHARE or FOR UPDATE) until it commits or rolls back.
-//   2. planDefaultLockKey below — taken ONLY when a PATCH sets
-//      isDefault: true, around the unset-old/set-new pair (same
-//      unsetThenSet shape as TermsService's isCurrent handling). If a
-//      single PATCH touches BOTH `parts` and `isDefault: true` at once,
-//      the plan row lock above is acquired FIRST, this one second —
-//      fixed order, never reversed; no other code path acquires either
-//      in combination with the other in the opposite order, so there is
-//      no deadlock to reason about between them.
+//      StudentPlanSelection, FOR UPDATE — UNCONDITIONALLY, fix round 1,
+//      2026-12-21 — on every FeesService.updatePlan call) — a REAL row
+//      lock via raw SQL, like PaymentNotice's own SELECT ... FOR UPDATE,
+//      not an advisory key, so there is no builder function for it
+//      here. Guards the race between "a plan has zero selections, so
+//      its parts are still editable" and "a brand-new selection is
+//      being created against this plan right now" — see PaymentPlan's
+//      schema comment — AND, since fix round 1, the "is the FINAL
+//      isDefault/isActive combination valid" check. FOR SHARE holders
+//      never block each other, only a concurrent FOR UPDATE; a FOR
+//      UPDATE holder blocks every other acquirer (FOR SHARE or FOR
+//      UPDATE) until it commits or rolls back.
+//   2. planDefaultLockKey below — taken ONLY when a PATCH (or a
+//      createPlan) sets isDefault: true, around the unset-old/set-new
+//      pair (same unsetThenSet shape as TermsService's isCurrent
+//      handling). Order with the plan row lock above, fix round 2
+//      (2026-12-21, item 2) — REVERSED from fix round 1: this advisory
+//      lock is now acquired FIRST, the row lock SECOND, whenever a
+//      single updatePlan PATCH sets isDefault: true (whether or not it
+//      also touches `parts`). The old order (row first) could deadlock
+//      two concurrent default-flip PATCHes on two DIFFERENT plans P and
+//      Q where P is the CURRENT default: PATCH Q locks row Q, acquires
+//      this advisory lock, then tries to unset P's isDefault (needs to
+//      lock row P) — while PATCH P has already locked row P (taken
+//      first, under the old order) and is itself blocked waiting on
+//      this SAME advisory lock (held by Q). Q waits on P's row; P waits
+//      on Q's advisory lock — a genuine Postgres deadlock (40P01), not
+//      merely slow. Taking this lock first closes it: neither PATCH can
+//      touch ANY row lock until it holds this single, per-school
+//      advisory lock, so the two sequences fully serialize and can
+//      never form a cycle. createPlan never takes a row lock on its own
+//      (new) row before this advisory lock, so it has nothing to
+//      reorder — unaffected by this fix. Fixed order, never reversed
+//      again; no other code path acquires either lock in combination
+//      with the other, so there is no further deadlock to reason about.
+//      See docs/DECISIONS.md, 2026-12-21.
 export function planDefaultLockKey(schoolId: string): string {
   return `fees:plan-default:${schoolId}`;
 }

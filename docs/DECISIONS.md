@@ -10407,3 +10407,62 @@ the default-flip test passed unaffected all 3 runs, as expected — it depends o
 only the recurring trigram false positive) and fresh-DB deploy (`scholametric_fresh_fix4`,
 "All migrations have been successfully applied.") both passed; both scratch databases
 dropped afterward.
+
+## 2026-12-21 — v0.10 step 4 fix round 2: plan-update ordering, default-flip deadlock, retry-once mutation gap
+
+1. `updatePlan`'s final-state check (`finalIsDefault && !finalIsActive` → 409) now runs
+   BEFORE any `parts` replacement, not after — a PATCH that will be rejected for an
+   invalid final state never mutates parts first. Tested: `{parts:[new], isDefault:true}`
+   on an inactive plan → 409, parts unchanged in the DB.
+
+2. Lock order for `updatePlan`'s `isDefault: true` branch REVERSED: the `planDefaultLockKey`
+   advisory lock is now acquired FIRST, the plan row's own `FOR UPDATE` SECOND — the
+   opposite of the order this file's previous fix-round entry described. The old order
+   (row first) could deadlock two concurrent default-flip PATCHes on two different plans P
+   and Q where P is the current default: PATCH Q locks row Q, acquires the advisory lock,
+   then needs to lock row P (to unset its `isDefault`) — while PATCH P has already locked
+   row P (taken first, under the old order) and is itself blocked waiting on the SAME
+   advisory lock Q holds. Q waits on P's row; P waits on Q's advisory lock — a genuine
+   Postgres deadlock (`40P01`), not merely slow. `createPlan` never takes a row lock on its
+   own new row before this advisory lock, so it had nothing to reorder. See
+   `lock-keys.ts`'s `planDefaultLockKey` comment for the full account.
+
+   New deterministic test: plan P starts as the default; hold PATCH Q's advisory lock for
+   400ms (via the existing `testHookAfterPlanDefaultLockAcquired` hook); fire PATCH P
+   `{isDefault:true, name}` while Q holds it. Mutation (revert to row-first): 3/3 runs
+   failed with a raw `500` (Postgres deadlock aborting one transaction); restored: 4/4
+   passed, both `200`, exactly one plan `is_default: true`.
+
+3. New static test seam `testHookAfterPlanRowLockAcquired`, fired right after the plan
+   row's `FOR UPDATE` on EVERY `updatePlan` path (not just `isDefault`). Test: hold PATCH A
+   `{isActive:false}` at the hook; fire PATCH B `{isDefault:true}` on the SAME plan; release
+   A. Mutation (drop `FOR UPDATE` from the row-read query): 3/3 runs failed — B raced ahead
+   on a stale read and both A's own later `UPDATE` (writing `isActive:false` against a row
+   B had meanwhile flipped to `isDefault:true`, now committed) and Postgres's own
+   `payment_plans_shape_chk` disagreed, surfacing as a raw `500` for A rather than the
+   clean `200`/`409` pair the real lock produces — a valid failure (not the exact mode
+   anticipated, but it still proves the lock is load-bearing). Restored: 4/4 passed (A
+   `200`, B `409`).
+
+4. Mutation-checking item 7's retry-once path (`createPlanSelection`) surfaced a real gap
+   in the fix round 1 test "409s if the retry ALSO conflicts": its sneak-in ran inside
+   `testHookAfterPlanSelectionConflictCaught`, which fires BEFORE the re-read — so the
+   sneak-in's new row was FOUND by that re-read itself and resolved via the earlier
+   "existing found, different plan" 409 branch, never reaching the retry's own insert or
+   its own catch block at all. Added a new hook, `testHookBeforePlanSelectionRetryInsert`,
+   firing AFTER the re-read confirms nothing is REQUESTED (i.e. the code is actually about
+   to retry) — the test's sneak-in was moved there. Mutation (remove the retry, throw
+   immediately — "put back findFirstOrThrow"): both the 201-replay-retry test AND the
+   409-retry-conflict test now correctly fail 3/3; restored: both pass 4/4.
+
+5. Accepted: a same-plan double-click where the first click's row is decided in the
+   catch-to-re-read window, and a third, unrelated request for the SAME plan wins the
+   retry's own race, resolves to a plain 409 for the double-clicker, not a replay — correct
+   (there is no longer any REQUESTED row that is "theirs"), if occasionally surprising to a
+   user who only ever intended one request. No code change; `createPlanSelection`'s
+   existing retry-once logic already does this.
+
+**Mutation checks, this fix round**: item 2's lock-order test, item 3's row-lock test, and
+item 4's two retry tests were each run 3x mutated (failing) / 4x restored (passing) against
+the ACTUAL code, per `CLAUDE.md` §7 item 8 — not merely asserted. Item 4 in particular
+caught a test that had been a false positive since fix round 1 (see point 4 above).

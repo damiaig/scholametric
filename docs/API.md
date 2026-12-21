@@ -3598,25 +3598,38 @@ check: deactivating the current default (`isActive: false`, `isDefault` left unc
 `true`) AND making an already-inactive plan the default (`isDefault: true`, `isActive`
 left unchanged `false`) (decided 2026-12-21, see `docs/DECISIONS.md`). Sending
 `{ isActive: false, isDefault: false }` together is explicitly fine — both land `false`,
-no conflict; this is how a school retires its default plan without a dangling one.
+no conflict; this is how a school retires its default plan without a dangling one. This
+check runs **before** any `parts` replacement (fix round 2, 2026-12-21, item 1) — a PATCH
+that bundles an invalid final state with a `parts` change is rejected `409` without ever
+touching `parts`.
 
-**Lock order**: the plan row's own real row lock (`SELECT ... FOR UPDATE`) is now taken
-**unconditionally** on every PATCH, regardless of which fields are present (fix round,
+**Lock order**: the plan row's own real row lock (`SELECT ... FOR UPDATE`) is taken
+**unconditionally** on every PATCH, regardless of which fields are present (fix round 1,
 2026-12-21 — previously only taken when `parts` was present, which left the
-isDefault/isActive merge check above reading an unlocked row); the `planDefaultLockKey`
-advisory lock (taken only when `isDefault: true`) is acquired **second**, inside that same
-lock — fixed order, never reversed, and never combined with this module's other three
-advisory lock keys. The row lock is what makes `parts` immutability race-proof against a
-concurrent `POST /me/children/:id/fees/plan-requests` (which takes a `FOR SHARE` lock on
-the same row while inserting its selection); the advisory lock is what makes two
-concurrent "make me default" PATCHes resolve to a clean `200`/`200` with exactly one plan
-ending up `is_default: true`, instead of racing into a raw `500` from the partial unique
-index. Both seams are deterministic, mutation-checked e2e tests (see
-`payment-plans.e2e-spec.ts`) — the default-flip one specifically depends on genuine
-interleaving (a real two-sided barrier before either side even attempts the lock); with
-the lock in place it always passes, since the lock makes the two PATCHes' paths through
-this code fully deterministic. **Response**: `200` with the updated `PaymentPlanRecord`.
-Writes an `audit_logs` row (`"paymentPlan"`/`"update"`).
+isDefault/isActive merge check above reading an unlocked row). Order with the
+`planDefaultLockKey` advisory lock (taken only when `isDefault: true`), fix round 2
+(2026-12-21, item 2) — **reversed** from fix round 1: the advisory lock is now acquired
+**first**, the row lock **second**, whenever a PATCH sets `isDefault: true`. The old order
+(row first) could deadlock two concurrent default-flip PATCHes on two different plans P
+and Q where P is the current default: PATCH Q locks row Q, acquires the advisory lock,
+then needs to lock row P to unset its `isDefault` — while PATCH P has already locked row P
+(taken first, under the old order) and is itself blocked waiting on that same advisory
+lock. Taking the advisory lock first closes this: neither PATCH can touch any row lock
+until it holds the single, per-school advisory lock, so the two sequences fully serialize
+and can never form a cycle — fixed order now, never reversed again, and never combined
+with this module's other three advisory lock keys. The row lock is what makes `parts`
+immutability race-proof against a concurrent `POST /me/children/:id/fees/plan-requests`
+(which takes a `FOR SHARE` lock on the same row while inserting its selection) and what
+makes two concurrent PATCHes of the SAME plan serialize correctly; the advisory lock is
+what makes two concurrent "make me default" PATCHes on different plans resolve to a clean
+`200`/`200` with exactly one plan ending up `is_default: true`, instead of racing into a
+raw `500` from the partial unique index or a deadlock. All of these are deterministic,
+mutation-checked e2e tests (see `payment-plans.e2e-spec.ts`) — the default-flip and
+lock-order tests specifically depend on genuine interleaving (a real barrier or timed hold
+before the relevant lock is even attempted); with the locks in place and correctly ordered
+they always pass, since the locks make the PATCHes' paths through this code fully
+deterministic. **Response**: `200` with the updated `PaymentPlanRecord`. Writes an
+`audit_logs` row (`"paymentPlan"`/`"update"`).
 
 ### `GET /fees/plan-requests?status=&termId=&studentId=&page=&pageSize=` (v0.10 step 4)
 
