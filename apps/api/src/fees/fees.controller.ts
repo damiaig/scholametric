@@ -21,6 +21,10 @@ import { ConfirmPaymentNoticeDto } from "./dto/confirm-payment-notice.dto";
 import { RejectPaymentNoticeDto } from "./dto/reject-payment-notice.dto";
 import { CreatePaymentDetailDto } from "./dto/create-payment-detail.dto";
 import { UpdatePaymentDetailDto } from "./dto/update-payment-detail.dto";
+import { CreatePaymentPlanDto } from "./dto/create-payment-plan.dto";
+import { UpdatePaymentPlanDto } from "./dto/update-payment-plan.dto";
+import { ListPlanRequestsQueryDto } from "./dto/list-plan-requests-query.dto";
+import { DecidePlanRequestDto } from "./dto/decide-plan-request.dto";
 
 // v0.10 step 1/2 (SPEC_V0.10.md §5/§6) — the role matrix for everything
 // built so far: PROPRIETOR/SCHOOL_ADMIN write schedules AND adjustments;
@@ -248,5 +252,41 @@ export class FeesController {
   @Get("payment-details/:id/history")
   listPaymentDetailHistory(@Param("id", ParseUUIDPipe) id: string, @Query() query: PaginationQueryDto) {
     return this.feesService.listPaymentDetailHistory(id, query);
+  }
+
+  // v0.10 step 4 (SPEC_V0.10.md §4/§5) — Bursar reads the plan list
+  // (same precedent as GET /fees/schedules) but never the approval
+  // queue below, and never writes (see docs/BACKLOG.md for why).
+  @Roles(UserRole.PROPRIETOR, UserRole.SCHOOL_ADMIN, UserRole.BURSAR)
+  @Get("plans")
+  listPlans(@Query() query: PaginationQueryDto) {
+    return this.feesService.listPlans(query);
+  }
+
+  @Roles(UserRole.PROPRIETOR, UserRole.SCHOOL_ADMIN)
+  @Audit("paymentPlan", "create")
+  @Post("plans")
+  createPlan(@Body() dto: CreatePaymentPlanDto) {
+    return this.feesService.createPlan(dto);
+  }
+
+  @Roles(UserRole.PROPRIETOR, UserRole.SCHOOL_ADMIN)
+  @Audit("paymentPlan", "update")
+  @Patch("plans/:id")
+  updatePlan(@Param("id", ParseUUIDPipe) id: string, @Body() dto: UpdatePaymentPlanDto) {
+    return this.feesService.updatePlan(id, dto);
+  }
+
+  @Roles(UserRole.PROPRIETOR, UserRole.SCHOOL_ADMIN)
+  @Get("plan-requests")
+  listPlanRequests(@Query() query: ListPlanRequestsQueryDto) {
+    return this.feesService.listPlanRequests(query);
+  }
+
+  @Roles(UserRole.PROPRIETOR, UserRole.SCHOOL_ADMIN)
+  @Audit("studentPlanSelection", "decide")
+  @Patch("plan-requests/:id")
+  decidePlanRequest(@Param("id", ParseUUIDPipe) id: string, @Body() dto: DecidePlanRequestDto, @CurrentUser() user: AuthenticatedUser) {
+    return this.feesService.decidePlanRequest(id, dto, user);
   }
 }

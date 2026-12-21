@@ -10279,3 +10279,197 @@ instead of its committed one — 3/3 mutated runs failed); restoring it passed a
 restored runs passed), confirmed `git diff`-clean before amending, per CLAUDE.md §7 item 8.
 (2026-12-20 fix round: redone at the required 3-mutated/4-restored counts; the original
 build's 1/1 count did not meet CLAUDE.md's own discipline.)
+
+## 2026-12-21 — v0.10 step 4: payment plans, parent-selectable installment schedules
+
+Three new tables: `payment_plans`, `payment_plan_parts` (a plan's immutable-once-selected
+installment breakdown), `student_plan_selections` (a parent's request to put a plan on a
+child for a term, staff-decided).
+
+1. **The 10000-basis-point sum invariant is app-level only, not a DB trigger** (confirmed)
+   — checked by the DTO (`PaymentPlanPartsSumConstraint`), a Zod schema in
+   `packages/shared`, and re-checked by `FeesService` inside its own transaction. Unlike
+   `ledger_entries`/`school_payment_detail_history`, nothing here needs tamper-evidence
+   against a raw-SQL bypass — three independent app-level checks are proportionate; a
+   `CONSTRAINT TRIGGER` would be new complexity this module doesn't otherwise use.
+
+2. **A plan's parts become immutable once any selection references it — enforced by a real
+   row lock, not just a service-level count check** (confirmed) — `updatePlan` locks the
+   plan row `FOR UPDATE` before checking `studentPlanSelection.count()`; `createPlanSelection`
+   takes `FOR SHARE` on the same row before inserting. Lock order, when one request needs
+   both this and the default-flip advisory lock: the row lock first, `planDefaultLockKey`
+   second — fixed, never reversed, never combined with this module's other three advisory
+   keys (`lock-keys.ts`). **SUPERSEDED, 2026-12-21 (fix round 2, item 2)**: this order was
+   found to deadlock and was REVERSED — advisory lock first, row lock second, whenever
+   `isDefault: true`. See the 2026-12-21 "fix round 2" entry below; left as originally
+   written here since this log is append-only.
+
+3. **Deactivating a school's current default plan is blocked, not just discouraged**
+   (confirmed, step 4 plan change #2) — `409` rather than silently leaving the school with
+   no default; the caller must make a different plan default first. `is_default -> is_active`
+   is also a raw DB `CHECK` (`payment_plans_shape_chk`), so this can never be violated even
+   by a direct `UPDATE`.
+
+4. **Approving a plan request is allowed even after its plan was later deactivated**
+   (confirmed, step 4 plan change #7) — deactivation only stops *new* requests from choosing
+   a plan; it never blocks deciding one already pending. `decidePlanRequest` has no
+   plan-active check at all.
+
+5. **`decidePlanRequest` has no lock** (confirmed) — same shape as `PaymentNotice`'s
+   original reject path: a single atomic `UPDATE ... WHERE status = 'REQUESTED'`
+   (`updateMany`, checked via its row count) resolves the double-decide race entirely on
+   Postgres's own row-update atomicity.
+
+6. **The default flip's resolution is live, not snapshotted** (confirmed) — a student with
+   no `APPROVED` selection resolves to "whichever plan is currently `is_default`." Flipping
+   the default immediately changes every such student's effective due dates; there is no
+   per-student pinning of "the default as it stood when I enrolled."
+
+7. **`PaymentPlan`/`PaymentPlanPart` carry no authorship columns** (confirmed) — `createPlan`/
+   `updatePlan` take no `currentUser` parameter at all, matching `FeeSchedule`'s own
+   precedent (a fees table with no `createdBy`/`updatedBy` columns omits the parameter
+   entirely rather than accepting-and-ignoring it).
+
+**Mutation checks** (CLAUDE.md §7 item 8, all three required this step, done at 3-mutated/
+4-restored from the start):
+- Plan-part immutability (`FOR UPDATE` in `updatePlan`'s parts branch): removing it let a
+  concurrent parts-edit see zero selections and succeed where it should have 409'd — 3/3
+  mutated runs failed, 4/4 restored runs passed.
+- Default flip (`planDefaultLockKey` advisory lock): the FIRST mutation attempt was a false
+  positive — the original test staggered two PATCHes via a fixed delay placed AFTER lock
+  acquisition, which (since only one caller can ever be inside that point at a time with the
+  real lock) dominated the ordering by itself regardless of whether the lock existed. Rebuilt
+  with a true two-sided barrier BEFORE either transaction attempts the lock
+  (`testHookBeforePlanDefaultLockAttempt`), releasing both together. Re-run: 3/3 mutated
+  runs failed (a raw 500 from the partial unique index), 4/4 restored runs passed.
+- Double-decide (`WHERE status = 'REQUESTED'` in `decidePlanRequest`): removing it let both
+  concurrent decides match and write — 3/3 mutated runs failed (the DB guard trigger still
+  caught the second write, but as a raw 500 instead of a clean 409), 4/4 restored runs
+  passed.
+
+## 2026-12-21 — v0.10 step 4 fix round
+
+1. **`updatePlan` now translates a unique-constraint violation on the name into a clean 409**
+   (confirmed) — previously only `createPlan` did; renaming or reactivating a plan into an
+   active-name collision raised a raw, untranslated `500`. Same `throwIfUniqueConstraint`
+   helper, same message, wrapped around the whole locked transaction.
+
+2. **`updatePlan`'s plan-row `FOR UPDATE` lock is now unconditional, and the deactivate/
+   make-default check is now a single "final merged state" rule** (confirmed) — superseded
+   the 2026-12-21 note above about a residual, accepted race in that check (the lock was only
+   taken when `dto.parts` was present, so the isDefault/isActive check read an unlocked row).
+   Now: `finalIsActive = dto.isActive ?? current.isActive`, `finalIsDefault = dto.isDefault ??
+   current.isDefault`, and `finalIsDefault && !finalIsActive` is the one 409 condition —
+   covering "deactivate the current default" and "make an inactive plan default" with the same
+   check. `createPlan` gets the input-level case (`isDefault: true` + explicit `isActive:
+   false` in one request) as a `400` instead, since there's no existing row to merge against.
+
+3. **The default-flip mutation test's barrier genuinely depends on real interleaving**
+   (confirmed, item 9) — it passes every time the lock is in place, because the lock itself
+   makes the two PATCHes' paths through `updatePlan` fully deterministic (one fully commits
+   before the other can even acquire it); the test's two-sided barrier only matters for
+   exposing what happens WITHOUT the lock. This is expected, not a weakness in the test — see
+   the mutation-check block above for the actual failing/passing counts.
+
+4. **Parent-facing selection records omit `requestedByUserId`/`decidedByUserId`** (confirmed,
+   item 3) — new `StudentPlanSelectionParentRecord` (packages/shared), used by
+   `createPlanSelection`/`listPlanSelectionsForStudent`. Staff-facing routes
+   (`listPlanRequests`/`decidePlanRequest`) keep the full `StudentPlanSelectionRecord` — the
+   requester/decider's identity is staff's business, not something to echo back to the parent
+   who already knows they made the request.
+
+5. **`PaymentPlanPartRecord` drops `id`** (confirmed, item 4) — parts have no stable,
+   cross-referenced identity (wholesale-replaced on every edit, never patched individually);
+   `position` is the only thing that orders them. Removed from the type, both mappers, and
+   `docs/API.md`.
+
+6. **`createPlanSelection`'s replay path retries once instead of ever surfacing a raw 500**
+   (confirmed, item 7) — if the `REQUESTED` row that caused the `P2002` was decided (or
+   otherwise stopped being `REQUESTED`) in the window between the failed insert and the
+   re-read, the re-read finds nothing, the partial unique index no longer blocks a fresh
+   insert, and the retry succeeds. A second conflict on the retry (a genuinely new `REQUESTED`
+   row won the race in between) is a clean `409`, not a second retry — no unbounded looping.
+   New test seam: `testHookAfterPlanSelectionConflictCaught`.
+
+7. **`student_plan_selections_decision_shape_chk`** (new, item 6) — `decided_by_user_id`/
+   `decided_at` are both `NULL` iff `status = 'REQUESTED'`, both `NOT NULL` otherwise, now a
+   raw DB `CHECK`, not just an app-level habit (the service already only ever set them
+   together). `decided_by_user_id`'s FK changed from Prisma's default `ON DELETE SET NULL` to
+   `ON DELETE RESTRICT` in the same migration, so a deleted decider's `User` row can never
+   silently null out a decided row's own history instead of being blocked outright.
+
+**Mutation checks, this fix round** — none of items 1-7 touch a NEW lock; `updatePlan`'s
+`FOR UPDATE` lock was made unconditional (a scope change, not a new mechanism). Removing the
+`FOR UPDATE` clause and running the plan-part-immutability and default-flip seam tests together,
+3x: the plan-part-immutability test failed all 3 runs (200 instead of the expected 409), while
+the default-flip test passed unaffected all 3 runs, as expected — it depends on the separate
+`planDefaultLockKey` advisory lock, not this row lock. Restoring the clause: both tests passed
+4/4.
+
+**Migration proofs, this fix round**: shadow diff (`scholametric_shadow_fix4`, exit code 2,
+only the recurring trigram false positive) and fresh-DB deploy (`scholametric_fresh_fix4`,
+"All migrations have been successfully applied.") both passed; both scratch databases
+dropped afterward.
+
+## 2026-12-21 — v0.10 step 4 fix round 2: plan-update ordering, default-flip deadlock, retry-once mutation gap
+
+1. `updatePlan`'s final-state check (`finalIsDefault && !finalIsActive` → 409) now runs
+   BEFORE any `parts` replacement, not after — a PATCH that will be rejected for an
+   invalid final state never mutates parts first. This was a real, persisted bug under
+   the old order, not a cosmetic one: returning a rejection `Outcome` is a normal return
+   from `runLockedTransaction`'s callback, not a thrown error, so the transaction still
+   COMMITS — the old order would have committed the parts replacement before the caller
+   ever saw the 409. Tested: `{parts:[new], isDefault:true}` on an inactive plan → 409,
+   parts unchanged in the DB.
+
+2. Lock order for `updatePlan`'s `isDefault: true` branch REVERSED: the `planDefaultLockKey`
+   advisory lock is now acquired FIRST, the plan row's own `FOR UPDATE` SECOND — the
+   opposite of the order this file's previous fix-round entry described. The old order
+   (row first) could deadlock two concurrent default-flip PATCHes on two different plans P
+   and Q where P is the current default: PATCH Q locks row Q, acquires the advisory lock,
+   then needs to lock row P (to unset its `isDefault`) — while PATCH P has already locked
+   row P (taken first, under the old order) and is itself blocked waiting on the SAME
+   advisory lock Q holds. Q waits on P's row; P waits on Q's advisory lock — a genuine
+   Postgres deadlock (`40P01`), not merely slow. `createPlan` never takes a row lock on its
+   own new row before this advisory lock, so it had nothing to reorder. See
+   `lock-keys.ts`'s `planDefaultLockKey` comment for the full account.
+
+   New deterministic test: plan P starts as the default; hold PATCH Q's advisory lock for
+   400ms (via the existing `testHookAfterPlanDefaultLockAcquired` hook); fire PATCH P
+   `{isDefault:true, name}` while Q holds it. Mutation (revert to row-first): 3/3 runs
+   failed with a raw `500` (Postgres deadlock aborting one transaction); restored: 4/4
+   passed, both `200`, exactly one plan `is_default: true`.
+
+3. New static test seam `testHookAfterPlanRowLockAcquired`, fired right after the plan
+   row's `FOR UPDATE` on EVERY `updatePlan` path (not just `isDefault`). Test: hold PATCH A
+   `{isActive:false}` at the hook; fire PATCH B `{isDefault:true}` on the SAME plan; release
+   A. Mutation (drop `FOR UPDATE` from the row-read query): 3/3 runs failed — B raced ahead
+   on a stale read and both A's own later `UPDATE` (writing `isActive:false` against a row
+   B had meanwhile flipped to `isDefault:true`, now committed) and Postgres's own
+   `payment_plans_shape_chk` disagreed, surfacing as a raw `500` for A rather than the
+   clean `200`/`409` pair the real lock produces — a valid failure (not the exact mode
+   anticipated, but it still proves the lock is load-bearing). Restored: 4/4 passed (A
+   `200`, B `409`).
+
+4. Mutation-checking item 7's retry-once path (`createPlanSelection`) surfaced a real gap
+   in the fix round 1 test "409s if the retry ALSO conflicts": its sneak-in ran inside
+   `testHookAfterPlanSelectionConflictCaught`, which fires BEFORE the re-read — so the
+   sneak-in's new row was FOUND by that re-read itself and resolved via the earlier
+   "existing found, different plan" 409 branch, never reaching the retry's own insert or
+   its own catch block at all. Added a new hook, `testHookBeforePlanSelectionRetryInsert`,
+   firing AFTER the re-read confirms nothing is REQUESTED (i.e. the code is actually about
+   to retry) — the test's sneak-in was moved there. Mutation (remove the retry, throw
+   immediately — "put back findFirstOrThrow"): both the 201-replay-retry test AND the
+   409-retry-conflict test now correctly fail 3/3; restored: both pass 4/4.
+
+5. Accepted: a same-plan double-click where the first click's row is decided in the
+   catch-to-re-read window, and a third, unrelated request for the SAME plan wins the
+   retry's own race, resolves to a plain 409 for the double-clicker, not a replay — correct
+   (there is no longer any REQUESTED row that is "theirs"), if occasionally surprising to a
+   user who only ever intended one request. No code change; `createPlanSelection`'s
+   existing retry-once logic already does this.
+
+**Mutation checks, this fix round**: item 2's lock-order test, item 3's row-lock test, and
+item 4's two retry tests were each run 3x mutated (failing) / 4x restored (passing) against
+the ACTUAL code, per `CLAUDE.md` §7 item 8 — not merely asserted. Item 4 in particular
+caught a test that had been a false positive since fix round 1 (see point 4 above).

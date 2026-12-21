@@ -163,6 +163,33 @@
   rendering it as anything other than plain text would be an XSS risk the backend does not
   guard against.
 
+- v0.10 step 4 (2026-12-21) — no endpoint yet surfaces a student's resolved plan status
+  (`computePlanStatus`/`resolveEffectivePlanId` in `plan-math.ts` are written and unit-tested, but
+  nothing in `FeesService`/`MeController` calls them). Deferred per the step 4 plan's Q1: a
+  composite `GET /me/children/:id/fees` (or staff equivalent) that surfaces `NO_PLAN`/`ON_TRACK`/
+  `DUE`/`OVERDUE` per child/term is the natural next step once a real UI needs it.
+
+- v0.10 step 4 (2026-12-21) — Bursar can read the plan list (`GET /fees/plans`) but not plan
+  requests (`GET /fees/plan-requests` stays Admin/Proprietor-only, confirmed via the bursar
+  negative sweep's generic discovery test). Deferred per the step 4 plan's Q1 — revisit if a
+  Bursar workflow ever needs to see pending plan requests, not just the plans themselves.
+
+- v0.10 step 4 (2026-12-21) — `POST /me/children/:childId/fees/plan-requests` carries no
+  `@Audit()` decorator (same precedent as `createChildPaymentNotice`), so no `audit_logs` row is
+  ever written for a parent's plan-request create, genuine or replayed. The e2e test asserting
+  "no new audit row on replay" is consequently trivial (`auditLog.count` is 0 both before and
+  after) — it would not catch a future regression that started writing audit rows only on
+  replay. If parent-initiated audit trails are ever added to this module, this route and its test
+  both need revisiting together.
+
+- v0.10 step 4 fix round (2026-12-21, item 9) — `GET /fees/plan-requests`'s
+  `StudentPlanSelectionRecord` is pure foreign-key soup for a staff user actually working the
+  queue: `studentId`, `termId`, `planId`, `requestedByUserId` with no names attached. Step 6
+  (reports/dashboards) should give this queue the student's name, class, the plan's name, and
+  the term's name — either by widening the record or via a dedicated staff-facing join, not by
+  making the parent-facing `StudentPlanSelectionParentRecord` carry them (that one stays
+  intentionally trimmed).
+
 ## 2026-12-14 — a stuck jest process and a rejected hypothesis: NOT two overlapping e2e runs
 While verifying `payments-property.e2e-spec.ts`'s new seeded PRNG (an UNREQUESTED extra check,
 not part of the step 3a deliverable itself — two same-seed runs, then a different-seed run),

@@ -329,6 +329,20 @@ describe("School payment details (e2e) — SPEC_V0.10.md §4/§5/§6, v0.10 step
       expect(response.status).toBe(400);
     });
 
+    it("400s an accountNumber of '------' or '- - - - -' on PATCH too, not just POST", async () => {
+      // v0.10 step 4 prep (2026-12-21) — the create-path test for this rule
+      // (payment-detail-account-number.validator.ts, shared by both DTOs)
+      // existed; this is the matching PATCH coverage that was missing.
+      const detail = await createDetailViaApi(sunriseAdminToken);
+      for (const accountNumber of ["------", "- - - - -"]) {
+        const response = await request(app.getHttpServer())
+          .patch(`/api/v1/fees/payment-details/${detail.id}`)
+          .set(auth(sunriseAdminToken))
+          .send({ accountNumber });
+        expect(response.status).toBe(400);
+      }
+    });
+
     it("409s a label change that collides with another ACTIVE row; leaves NO history row behind", async () => {
       const takenLabel = freshLabel("TAKEN");
       await createDetailViaApi(sunriseAdminToken, { label: takenLabel });

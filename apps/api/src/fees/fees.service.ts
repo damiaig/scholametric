@@ -1,6 +1,6 @@
 import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
-import { LedgerEntryType, PaymentMethod, PaymentNoticeStatus, Prisma } from "@prisma/client";
-import { schoolToday } from "@scholametric/shared";
+import { LedgerEntryType, PaymentMethod, PaymentNoticeStatus, Prisma, StudentPlanSelectionStatus } from "@prisma/client";
+import { PAYMENT_PLAN_TOTAL_BASIS_POINTS, schoolToday } from "@scholametric/shared";
 import { PrismaService } from "../prisma/prisma.service";
 import { TenantContext } from "../common/tenant/tenant-context";
 import { forSchool } from "../common/tenant/for-school";
@@ -9,7 +9,7 @@ import { PaginationQueryDto } from "../common/pagination/pagination-query.dto";
 import { throwIfForeignKeyConstraint, throwIfUniqueConstraint } from "../common/prisma/prisma-errors";
 import { runLockedTransaction } from "../common/prisma/locked-transaction";
 import { mapLockContentionError } from "../common/filters/all-exceptions.filter";
-import { paymentReferenceLockKey, receiptCounterLockKey, studentLockKey } from "../grades/lock-keys";
+import { paymentReferenceLockKey, planDefaultLockKey, receiptCounterLockKey, studentLockKey } from "../grades/lock-keys";
 import { SKIP_AUDIT } from "../common/decorators/audit.decorator";
 import type { AuthenticatedUser } from "../common/types/authenticated-user";
 import type {
@@ -20,9 +20,13 @@ import type {
   LedgerEntryRecord,
   PaymentNoticeRecord,
   PaymentNoticeStaffRecord,
+  PaymentPlanParentRecord,
+  PaymentPlanRecord,
   SchoolPaymentDetailHistoryRecord,
   SchoolPaymentDetailParentRecord,
   SchoolPaymentDetailRecord,
+  StudentPlanSelectionParentRecord,
+  StudentPlanSelectionRecord,
 } from "@scholametric/shared";
 import { computeBalance, computeFifoTermBreakdown, wouldReversalOverdrawRefunds, type LedgerAggregateRow } from "./ledger-math";
 import { CreateFeeScheduleDto } from "./dto/create-fee-schedule.dto";
@@ -41,12 +45,23 @@ import { RejectPaymentNoticeDto } from "./dto/reject-payment-notice.dto";
 import { ListPaymentNoticesQueryDto } from "./dto/list-payment-notices-query.dto";
 import { CreatePaymentDetailDto } from "./dto/create-payment-detail.dto";
 import { UpdatePaymentDetailDto } from "./dto/update-payment-detail.dto";
+import { CreatePaymentPlanDto } from "./dto/create-payment-plan.dto";
+import { UpdatePaymentPlanDto } from "./dto/update-payment-plan.dto";
+import { ListPlanRequestsQueryDto } from "./dto/list-plan-requests-query.dto";
+import { DecidePlanRequestDto } from "./dto/decide-plan-request.dto";
+import { CreatePlanSelectionDto } from "./dto/create-plan-selection.dto";
 
 const scheduleInclude = {
   items: { orderBy: { position: "asc" } },
 } satisfies Prisma.FeeScheduleInclude;
 
 type ScheduleRow = Prisma.FeeScheduleGetPayload<{ include: typeof scheduleInclude }>;
+
+const planInclude = {
+  parts: { orderBy: { position: "asc" } },
+} satisfies Prisma.PaymentPlanInclude;
+type PlanRow = Prisma.PaymentPlanGetPayload<{ include: typeof planInclude }>;
+type SelectionRow = Prisma.StudentPlanSelectionGetPayload<Record<string, never>>;
 type LedgerEntryRow = Prisma.LedgerEntryGetPayload<Record<string, never>>;
 
 // v0.10 step 3c — a parent never has to cross a second join to see their
@@ -179,6 +194,101 @@ export class FeesService {
   // its own "current" state, rather than racing past and losing an
   // update or a history snapshot. See updatePaymentDetail's own call site.
   static testHookAfterPaymentDetailLockAcquired: () => Promise<void> = async () => {};
+
+  // v0.10 step 4 — TEST SEAM, no-op in production. Called from
+  // createPlanSelection, right after the target plan row's own
+  // SELECT ... FOR SHARE is granted, before the INSERT of the
+  // StudentPlanSelection row (or the pending-duplicate catch/replay
+  // logic around it). Lets a test pause a selection-create mid-
+  // transaction, WHILE it still holds FOR SHARE on the plan row, to
+  // prove a concurrent updatePlan parts-edit on the SAME plan (which
+  // needs FOR UPDATE) genuinely blocks until this transaction commits —
+  // so the edit's own "zero selections exist" re-check, taken after its
+  // FOR UPDATE is finally granted, correctly sees the just-created
+  // selection and refuses the edit, rather than racing past it. See
+  // createPlanSelection's own call site.
+  static testHookAfterPlanSelectionShareLockAcquired: () => Promise<void> = async () => {};
+
+  // v0.10 step 4 fix round (2026-12-21, item 7) — TEST SEAM, no-op in
+  // production. Called from createPlanSelection's catch block, right
+  // after a P2002 is caught, BEFORE the re-read that decides
+  // replay-vs-409. Lets a test open exactly the window the retry-once
+  // logic exists for: something was REQUESTED at INSERT time (hence the
+  // conflict), but is no longer REQUESTED by the time of the re-read
+  // (e.g. decided in between) — the partial unique index no longer
+  // blocks a fresh insert, so the re-read finds nothing and the retry
+  // path runs. See createPlanSelection's own call site.
+  static testHookAfterPlanSelectionConflictCaught: () => Promise<void> = async () => {};
+
+  // v0.10 step 4 fix round 2 (2026-12-21, item 4) — TEST SEAM, no-op in
+  // production. Called from createPlanSelection's catch block, AFTER
+  // the re-read has found NOTHING REQUESTED for this student+term
+  // (i.e. the code is actually about to retry the insert), unlike
+  // testHookAfterPlanSelectionConflictCaught above, which fires BEFORE
+  // that re-read. A side effect injected at the EARLIER hook that
+  // creates a new REQUESTED row is found BY that re-read itself, so it
+  // resolves via the existing "existing found, different plan" 409
+  // branch and never actually reaches — let alone conflicts against —
+  // the retry's own insert. This hook is the one place a test can
+  // deterministically inject a fresh REQUESTED row into the EXACT
+  // window the retry's own insert needs to race against, to prove its
+  // own catch (not the earlier, unrelated branch) maps a second
+  // conflict to a clean 409. See createPlanSelection's own call site.
+  static testHookBeforePlanSelectionRetryInsert: () => Promise<void> = async () => {};
+
+  // v0.10 step 4 — TEST SEAM, no-op in production. Called from
+  // updatePlan, right after the planDefaultLockKey advisory lock
+  // (lock-keys.ts) is acquired. Fix round 2 (2026-12-21, item 2): the
+  // advisory lock is now acquired BEFORE the plan row's own FOR UPDATE
+  // (reversed from fix round 1 — see updatePlan's own doc comment and
+  // lock-keys.ts's planDefaultLockKey comment for why), so this hook now
+  // fires before the row lock too, not between it and the unset-old-
+  // default/set-new-default pair. Lets a test pause a "make me the
+  // default" PATCH at this exact point to observe lock-acquisition
+  // ordering. See updatePlan's own call site.
+  static testHookAfterPlanDefaultLockAcquired: () => Promise<void> = async () => {};
+
+  // v0.10 step 4 fix round 2 (2026-12-21, item 3) — TEST SEAM, no-op in
+  // production. Called from updatePlan, right after the plan row's own
+  // SELECT ... FOR UPDATE is granted, on EVERY updatePlan path (whether
+  // or not dto.isDefault is set — this is the ONE call site, reached by
+  // every PATCH). Lets a test pause a PATCH mid-transaction, WHILE it
+  // still holds the row lock, to prove a concurrent PATCH of the SAME
+  // plan genuinely blocks on it and then reads THIS PATCH's committed
+  // result as its own "current" state, rather than racing past it. See
+  // updatePlan's own call site.
+  static testHookAfterPlanRowLockAcquired: () => Promise<void> = async () => {};
+
+  // v0.10 step 4 — TEST SEAM, no-op in production. Called from
+  // createPlan/updatePlan's isDefault branch, BEFORE the
+  // planDefaultLockKey advisory lock attempt — i.e. before either
+  // transaction has done anything serializing. A test uses this as a
+  // BARRIER (same shape as testHookBeforePlanRequestDecisionUpdate):
+  // it holds BOTH of two concurrent "make me default" calls here, then
+  // releases both at once, so their two lock-acquire-then-flip
+  // sequences race for real rather than one being staggered well clear
+  // of the other by an artificial delay (which would hide whether the
+  // lock is actually doing anything — a fixed delay AFTER the lock is
+  // acquired dominates ordering by itself, regardless of whether the
+  // lock exists, since by construction only one caller can even be
+  // inside that later hook at a time). With the lock, both still
+  // resolve 200 with exactly one is_default: true; without it, the
+  // flips can race into a genuine partial-unique-index violation (a
+  // raw 500) or a transient double-default. See createPlan/updatePlan's
+  // own call sites.
+  static testHookBeforePlanDefaultLockAttempt: () => Promise<void> = async () => {};
+
+  // v0.10 step 4 — TEST SEAM, no-op in production. Called from
+  // decidePlanRequest, after the pre-read (404 check) but BEFORE the
+  // atomic conditional UPDATE (`WHERE status = 'REQUESTED'`). Deliberately
+  // NOT paired with any lock — this race is resolved by the UPDATE
+  // statement's own row-level atomicity, same as PaymentNotice's
+  // original (pre-fix-round) double-reject case. A test uses this as a
+  // BARRIER: it holds BOTH of two concurrent decide calls here, then
+  // releases both at once, so their two UPDATE statements race for real
+  // at the database level rather than one simply running before the
+  // other starts. See decidePlanRequest's own call site.
+  static testHookBeforePlanRequestDecisionUpdate: () => Promise<void> = async () => {};
 
   // GET /fees/students (SPEC_V0.10.md §5) — the Bursar's own, narrower
   // lookup. Deliberately NOT a call into StudentsService: the Bursar must
@@ -1665,6 +1775,413 @@ export class FeesService {
     }
     return schedule;
   }
+
+  // GET /fees/plans (SPEC_V0.10.md §4/§5) — staff list, Bursar read-only,
+  // same precedent as GET /fees/schedules.
+  async listPlans(query: PaginationQueryDto): Promise<Paginated<PaymentPlanRecord>> {
+    const schoolId = this.tenantContext.schoolId;
+    const where = forSchool(schoolId, {});
+    const [rows, total] = await this.prisma.$transaction([
+      this.prisma.paymentPlan.findMany({
+        where,
+        include: planInclude,
+        orderBy: [{ isActive: "desc" }, { name: "asc" }, { id: "asc" }],
+        skip: (query.page - 1) * query.pageSize,
+        take: query.pageSize,
+      }),
+      this.prisma.paymentPlan.count({ where }),
+    ]);
+    return paginate(rows.map(toPlanRecord), total, query.page, query.pageSize);
+  }
+
+  // GET /me/payment-plans (SPEC_V0.10.md §4/§5) — a parent choosing a
+  // plan sees only ACTIVE ones, trimmed (no isDefault/created/updated —
+  // same "parent view hides staff-only fields" precedent as
+  // listActivePaymentDetailsForParent).
+  async listActivePlansForParent(query: PaginationQueryDto): Promise<Paginated<PaymentPlanParentRecord>> {
+    const schoolId = this.tenantContext.schoolId;
+    const where = forSchool(schoolId, { isActive: true });
+    const [rows, total] = await this.prisma.$transaction([
+      this.prisma.paymentPlan.findMany({
+        where,
+        include: planInclude,
+        orderBy: [{ name: "asc" }, { id: "asc" }],
+        skip: (query.page - 1) * query.pageSize,
+        take: query.pageSize,
+      }),
+      this.prisma.paymentPlan.count({ where }),
+    ]);
+    return paginate(rows.map(toParentPlanRecord), total, query.page, query.pageSize);
+  }
+
+  // POST /fees/plans (SPEC_V0.10.md §4/§5) — no createdBy/updatedBy
+  // column exists on PaymentPlan (same reasoning as FeeSchedule's own
+  // createSchedule, which also takes no currentUser — neither table
+  // tracks authorship). isDefault defaults false, isActive defaults
+  // true. The parts' shares summing to exactly 10000 is re-checked here
+  // (the DTO/Zod already checked it) because this is the one real
+  // enforcement point — deliberately app-level, not a DB trigger, see
+  // docs/DECISIONS.md.
+  async createPlan(dto: CreatePaymentPlanDto): Promise<PaymentPlanRecord> {
+    const schoolId = this.tenantContext.schoolId;
+    const sum = dto.parts.reduce((total, part) => total + part.shareBasisPoints, 0);
+    if (sum !== PAYMENT_PLAN_TOTAL_BASIS_POINTS) {
+      throw new BadRequestException(`The parts' shares must add up to exactly ${PAYMENT_PLAN_TOTAL_BASIS_POINTS} basis points (100%).`);
+    }
+    if (dto.isDefault === true && dto.isActive === false) {
+      throw new BadRequestException("A plan cannot be both the default and inactive.");
+    }
+
+    try {
+      const created = await runLockedTransaction(this.prisma, async (tx) => {
+        if (dto.isDefault) {
+          await FeesService.testHookBeforePlanDefaultLockAttempt();
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${planDefaultLockKey(schoolId)}))`;
+          await FeesService.testHookAfterPlanDefaultLockAcquired();
+          await tx.paymentPlan.updateMany({ where: forSchool(schoolId, { isDefault: true }), data: { isDefault: false } });
+        }
+        return tx.paymentPlan.create({
+          data: {
+            schoolId,
+            name: dto.name,
+            isDefault: dto.isDefault ?? false,
+            isActive: dto.isActive ?? true,
+            parts: {
+              create: dto.parts.map((part, index) => ({
+                schoolId,
+                position: index,
+                shareBasisPoints: part.shareBasisPoints,
+                dueOffsetDays: part.dueOffsetDays,
+              })),
+            },
+          },
+          include: planInclude,
+        });
+      });
+      return toPlanRecord(created);
+    } catch (error) {
+      throwIfUniqueConstraint(error, "An active plan with this name already exists.");
+    }
+  }
+
+  // PATCH /fees/plans/:id (SPEC_V0.10.md §4/§5) — every field optional,
+  // last-writer-wins. The plan row's own FOR UPDATE lock (lock-keys.ts's
+  // fees:plan namespace note) is taken UNCONDITIONALLY, before even
+  // checking `parts` — fix round 1, 2026-12-21: the OLD code only locked
+  // when `parts` was present, so the "is the FINAL isDefault/isActive
+  // combination valid" check below read `current.isDefault` via a plain,
+  // unlocked `findUniqueOrThrow` and had a real (if low-probability,
+  // admin-only) race — see docs/DECISIONS.md, 2026-12-21, for the
+  // superseded note.
+  //
+  // Lock ORDER, fix round 2 (2026-12-21, item 2) — REVERSED from fix
+  // round 1: when dto.isDefault === true, the planDefaultLockKey
+  // advisory lock (lock-keys.ts) is now taken FIRST, before this row
+  // lock, not after. Fix round 1's order (row first, then advisory)
+  // could deadlock two concurrent default-flip PATCHes on two DIFFERENT
+  // plans P and Q where P is the CURRENT default: PATCH Q locks row Q,
+  // then acquires the advisory lock, then tries to unset P's isDefault
+  // (needs to lock row P) — while PATCH P has already locked row P
+  // (taken first, under the old order) and is itself blocked waiting on
+  // the SAME advisory lock (held by Q). Q waits on P's row; P waits on
+  // Q's advisory lock — a genuine Postgres deadlock (40P01), not merely
+  // slow. Taking the advisory lock first closes this: neither PATCH can
+  // touch ANY row lock until it holds the single, per-school advisory
+  // lock, so the two sequences fully serialize and can never form a
+  // cycle. See lock-keys.ts's planDefaultLockKey comment and
+  // docs/DECISIONS.md for the full account. testHookAfterPlanRowLockAcquired
+  // fires right after the row lock, on EVERY path (isDefault or not).
+  //
+  // Item 1 fix round 2 — the FINAL merged-state check (isDefault/
+  // isActive) now runs BEFORE any parts replacement, so a PATCH that
+  // will be rejected for an invalid final state never mutates parts
+  // first. This is NOT moot: returning an Outcome value (even a
+  // rejection kind like "cannotBeInactiveDefault") is a normal return,
+  // not a thrown error, so runLockedTransaction's wrapped callback
+  // still COMMITS — under the old order (parts replaced, THEN this
+  // check), a PATCH rejected for an invalid final isDefault/isActive
+  // combination would have already committed the parts replacement
+  // before the caller ever saw the 409. Checking first means a rejected
+  // PATCH never touches parts at all, and also means the parts-locked/
+  // selection-count query below never runs needlessly on a request that
+  // was always going to be rejected anyway.
+  //
+  // The FINAL merged state (dto value if provided, else the row's
+  // current value) can never be isDefault: true with isActive: false —
+  // this covers BOTH deactivating the current default (dto.isActive:
+  // false, isDefault unchanged true) AND making an inactive plan default
+  // (dto.isDefault: true, isActive unchanged false), one check either
+  // way. {isActive: false, isDefault: false} together is explicitly
+  // fine — both land false, no conflict.
+  async updatePlan(id: string, dto: UpdatePaymentPlanDto): Promise<PaymentPlanRecord> {
+    const schoolId = this.tenantContext.schoolId;
+    if (Object.values(dto).every((value) => value === undefined)) {
+      throw new BadRequestException("At least one field must be provided.");
+    }
+    if (dto.parts) {
+      const sum = dto.parts.reduce((total, part) => total + part.shareBasisPoints, 0);
+      if (sum !== PAYMENT_PLAN_TOTAL_BASIS_POINTS) {
+        throw new BadRequestException(`The parts' shares must add up to exactly ${PAYMENT_PLAN_TOTAL_BASIS_POINTS} basis points (100%).`);
+      }
+    }
+
+    type Outcome =
+      | { kind: "notFound" }
+      | { kind: "partsLocked" }
+      | { kind: "cannotBeInactiveDefault" }
+      | { kind: "updated"; plan: PlanRow };
+
+    try {
+      const outcome = await runLockedTransaction(this.prisma, async (tx): Promise<Outcome> => {
+        if (dto.isDefault === true) {
+          await FeesService.testHookBeforePlanDefaultLockAttempt();
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${planDefaultLockKey(schoolId)}))`;
+          await FeesService.testHookAfterPlanDefaultLockAcquired();
+        }
+
+        const rows = await tx.$queryRaw<{ isDefault: boolean; isActive: boolean }[]>`
+          SELECT is_default AS "isDefault", is_active AS "isActive" FROM payment_plans
+          WHERE id = ${id}::uuid AND school_id = ${schoolId}::uuid FOR UPDATE
+        `;
+        await FeesService.testHookAfterPlanRowLockAcquired();
+        const current = rows[0];
+        if (!current) {
+          return { kind: "notFound" };
+        }
+
+        const finalIsActive = dto.isActive ?? current.isActive;
+        const finalIsDefault = dto.isDefault ?? current.isDefault;
+        if (finalIsDefault && !finalIsActive) {
+          return { kind: "cannotBeInactiveDefault" };
+        }
+
+        if (dto.parts) {
+          const selectionCount = await tx.studentPlanSelection.count({ where: forSchool(schoolId, { planId: id }) });
+          if (selectionCount > 0) {
+            return { kind: "partsLocked" };
+          }
+          await tx.paymentPlanPart.deleteMany({ where: forSchool(schoolId, { planId: id }) });
+          await tx.paymentPlanPart.createMany({
+            data: dto.parts.map((part, index) => ({
+              schoolId,
+              planId: id,
+              position: index,
+              shareBasisPoints: part.shareBasisPoints,
+              dueOffsetDays: part.dueOffsetDays,
+            })),
+          });
+        }
+
+        if (dto.isDefault === true) {
+          await tx.paymentPlan.updateMany({ where: forSchool(schoolId, { isDefault: true, NOT: { id } }), data: { isDefault: false } });
+        }
+
+        const data: Prisma.PaymentPlanUpdateInput = {};
+        if (dto.name !== undefined) data.name = dto.name;
+        if (dto.isDefault !== undefined) data.isDefault = dto.isDefault;
+        if (dto.isActive !== undefined) data.isActive = dto.isActive;
+
+        const plan = await tx.paymentPlan.update({ where: { id }, data, include: planInclude });
+        return { kind: "updated", plan };
+      });
+
+      switch (outcome.kind) {
+        case "notFound":
+          throw new NotFoundException("Payment plan not found.");
+        case "partsLocked":
+          throw new ConflictException("This plan's parts cannot be edited once any selection references it.");
+        case "cannotBeInactiveDefault":
+          throw new ConflictException("A plan cannot be both the default and inactive.");
+        case "updated":
+          return toPlanRecord(outcome.plan);
+      }
+    } catch (error) {
+      throwIfUniqueConstraint(error, "An active plan with this name already exists.");
+    }
+  }
+
+  // GET /fees/plan-requests (SPEC_V0.10.md §5) — Admin/Proprietor only
+  // (the approval queue; Bursar is deliberately NOT given this, unlike
+  // GET /fees/plans — see docs/BACKLOG.md).
+  async listPlanRequests(query: ListPlanRequestsQueryDto): Promise<Paginated<StudentPlanSelectionRecord>> {
+    const schoolId = this.tenantContext.schoolId;
+    const where = forSchool(schoolId, {
+      ...(query.status ? { status: query.status } : {}),
+      ...(query.termId ? { termId: query.termId } : {}),
+      ...(query.studentId ? { studentId: query.studentId } : {}),
+    });
+    const [rows, total] = await this.prisma.$transaction([
+      this.prisma.studentPlanSelection.findMany({
+        where,
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        skip: (query.page - 1) * query.pageSize,
+        take: query.pageSize,
+      }),
+      this.prisma.studentPlanSelection.count({ where }),
+    ]);
+    return paginate(rows.map(toSelectionRecord), total, query.page, query.pageSize);
+  }
+
+  // PATCH /fees/plan-requests/:id (SPEC_V0.10.md §5) — REQUESTED ->
+  // APPROVED/REJECTED exactly once. No lock: the atomic conditional
+  // UPDATE's own row-level atomicity resolves the double-decide race
+  // (same reasoning as PaymentNotice's original cut) — see
+  // testHookBeforePlanRequestDecisionUpdate's own comment for how the
+  // deterministic test exploits this. Approving a request is ALLOWED
+  // even if the plan has since been deactivated (decided 2026-12-21,
+  // docs/DECISIONS.md) — deactivation only stops NEW requests from
+  // choosing a plan, never blocks deciding one already pending.
+  async decidePlanRequest(id: string, dto: DecidePlanRequestDto, currentUser: AuthenticatedUser): Promise<StudentPlanSelectionRecord> {
+    const schoolId = this.tenantContext.schoolId;
+
+    const exists = await this.prisma.studentPlanSelection.findFirst({ where: forSchool(schoolId, { id }) });
+    if (!exists) {
+      throw new NotFoundException("Plan request not found.");
+    }
+
+    await FeesService.testHookBeforePlanRequestDecisionUpdate();
+
+    const result = await this.prisma.studentPlanSelection.updateMany({
+      where: { id, schoolId, status: StudentPlanSelectionStatus.REQUESTED },
+      data: {
+        status: dto.status,
+        decidedByUserId: currentUser.userId,
+        decidedAt: new Date(),
+        note: dto.note ?? null,
+      },
+    });
+
+    if (result.count === 0) {
+      throw new ConflictException("This plan request has already been decided.");
+    }
+
+    const updated = await this.prisma.studentPlanSelection.findUniqueOrThrow({ where: { id } });
+    return toSelectionRecord(updated);
+  }
+
+  // POST /me/children/:childId/fees/plan-requests (SPEC_V0.10.md §5) —
+  // PARENT only, assertChildBelongsToCaller already run by the caller
+  // (same contract as createPaymentNotice). Content-idempotent: the
+  // SAME student+term+plan while a REQUESTED row is already open
+  // replays it (201 + Idempotent-Replayed, no new audit row, via
+  // SKIP_AUDIT); a DIFFERENT plan while one is open is a 409 (decided
+  // 2026-12-21). A nonexistent or foreign-school termId/planId is a
+  // 404 (never leaks existence across tenants); an existing but
+  // INACTIVE plan is a 400 (it exists in this school, it just isn't
+  // offered right now); a term with no CHARGE rows yet for this
+  // student is a 400 (SPEC_V0.10.md §5: "only for a term whose charges
+  // exist"). Returns the trimmed parent record (no requestedByUserId/
+  // decidedByUserId — see StudentPlanSelectionParentRecord).
+  async createPlanSelection(
+    studentId: string,
+    dto: CreatePlanSelectionDto,
+    currentUser: AuthenticatedUser,
+  ): Promise<{ record: StudentPlanSelectionParentRecord; replayed: boolean }> {
+    const schoolId = this.tenantContext.schoolId;
+
+    const term = await this.prisma.term.findFirst({ where: forSchool(schoolId, { id: dto.termId }) });
+    if (!term) {
+      throw new NotFoundException("Term not found.");
+    }
+    const hasCharges = await this.prisma.ledgerEntry.findFirst({
+      where: forSchool(schoolId, { studentId, termId: dto.termId, type: LedgerEntryType.CHARGE }),
+    });
+    if (!hasCharges) {
+      throw new BadRequestException("No charges have been generated for this term yet.");
+    }
+
+    const plan = await this.prisma.paymentPlan.findFirst({ where: forSchool(schoolId, { id: dto.planId }) });
+    if (!plan) {
+      throw new NotFoundException("Payment plan not found.");
+    }
+    if (!plan.isActive) {
+      throw new BadRequestException("This plan is not currently offered.");
+    }
+
+    const attemptInsert = () =>
+      runLockedTransaction(this.prisma, async (tx) => {
+        await tx.$queryRaw`SELECT id FROM payment_plans WHERE id = ${dto.planId}::uuid AND school_id = ${schoolId}::uuid FOR SHARE`;
+        await FeesService.testHookAfterPlanSelectionShareLockAcquired();
+        return tx.studentPlanSelection.create({
+          data: {
+            schoolId,
+            studentId,
+            termId: dto.termId,
+            planId: dto.planId,
+            requestedByUserId: currentUser.userId,
+            note: dto.note,
+          },
+        });
+      });
+
+    try {
+      const created = await attemptInsert();
+      return { record: toParentSelectionRecord(created), replayed: false };
+    } catch (error) {
+      if (!(error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002")) {
+        throw error;
+      }
+      await FeesService.testHookAfterPlanSelectionConflictCaught();
+      const existing = await this.prisma.studentPlanSelection.findFirst({
+        where: forSchool(schoolId, { studentId, termId: dto.termId, status: StudentPlanSelectionStatus.REQUESTED }),
+      });
+      if (existing) {
+        if (existing.planId === dto.planId) {
+          const record = toParentSelectionRecord(existing) as StudentPlanSelectionParentRecord & Record<symbol, unknown>;
+          record[SKIP_AUDIT] = true;
+          return { record, replayed: true };
+        }
+        throw new ConflictException("A pending plan request already exists for this term with a different plan.");
+      }
+
+      // The REQUESTED row that caused the P2002 was decided (or
+      // otherwise stopped being REQUESTED) between the failed insert
+      // and this re-read — the partial unique index no longer blocks a
+      // fresh insert, so retry exactly once rather than surfacing a
+      // raw 500. If the retry ALSO conflicts (a genuinely new
+      // REQUESTED row won the race in between), give up with a clean
+      // 409 instead of looping.
+      //
+      // Fix round 2 (2026-12-21, item 5) — accepted: this also covers a
+      // same-plan double-click where the FIRST click's row is decided in
+      // this exact window and a THIRD, unrelated request for the SAME
+      // plan wins the retry's own race. The retry then conflicts against
+      // that new row rather than finding nothing, so the double-clicker
+      // gets a plain 409, not a replay — correct (there is no longer any
+      // REQUESTED row that is "theirs" to replay), if occasionally
+      // surprising to a user who only ever intended one request.
+      await FeesService.testHookBeforePlanSelectionRetryInsert();
+      try {
+        const retried = await attemptInsert();
+        return { record: toParentSelectionRecord(retried), replayed: false };
+      } catch (retryError) {
+        if (retryError instanceof Prisma.PrismaClientKnownRequestError && retryError.code === "P2002") {
+          throw new ConflictException("A pending plan request already exists for this term with a different plan.");
+        }
+        throw retryError;
+      }
+    }
+  }
+
+  // GET /me/children/:childId/fees/plan-requests (SPEC_V0.10.md §5) —
+  // PARENT only, own child — the full request history (every status),
+  // not just the current one, so a family can see a past rejection's
+  // reason alongside a newer pending/approved request. Trimmed parent
+  // record, same shape as createPlanSelection's own response.
+  async listPlanSelectionsForStudent(studentId: string, query: PaginationQueryDto): Promise<Paginated<StudentPlanSelectionParentRecord>> {
+    const schoolId = this.tenantContext.schoolId;
+    const where = forSchool(schoolId, { studentId });
+    const [rows, total] = await this.prisma.$transaction([
+      this.prisma.studentPlanSelection.findMany({
+        where,
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        skip: (query.page - 1) * query.pageSize,
+        take: query.pageSize,
+      }),
+      this.prisma.studentPlanSelection.count({ where }),
+    ]);
+    return paginate(rows.map(toParentSelectionRecord), total, query.page, query.pageSize);
+  }
 }
 
 function sumRows(rows: LedgerAggregateRow[], predicate: (row: LedgerAggregateRow) => boolean): bigint {
@@ -1762,6 +2279,68 @@ function toHistoryRecord(row: SchoolPaymentDetailHistoryRow): SchoolPaymentDetai
     isActive: row.isActive,
     supersededByUserId: row.supersededByUserId,
     supersededAt: row.supersededAt.toISOString(),
+  };
+}
+
+function toPlanRecord(row: PlanRow): PaymentPlanRecord {
+  return {
+    id: row.id,
+    name: row.name,
+    isDefault: row.isDefault,
+    isActive: row.isActive,
+    parts: row.parts.map((part) => ({
+      position: part.position,
+      shareBasisPoints: part.shareBasisPoints,
+      dueOffsetDays: part.dueOffsetDays,
+    })),
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+function toParentPlanRecord(row: PlanRow): PaymentPlanParentRecord {
+  return {
+    id: row.id,
+    name: row.name,
+    parts: row.parts.map((part) => ({
+      position: part.position,
+      shareBasisPoints: part.shareBasisPoints,
+      dueOffsetDays: part.dueOffsetDays,
+    })),
+  };
+}
+
+function toSelectionRecord(row: SelectionRow): StudentPlanSelectionRecord {
+  return {
+    id: row.id,
+    studentId: row.studentId,
+    termId: row.termId,
+    planId: row.planId,
+    status: row.status,
+    requestedByUserId: row.requestedByUserId,
+    decidedByUserId: row.decidedByUserId,
+    decidedAt: row.decidedAt ? row.decidedAt.toISOString() : null,
+    note: row.note,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+// Trimmed shape for a parent's own view (createPlanSelection,
+// listPlanSelectionsForStudent) — omits requestedByUserId/
+// decidedByUserId, see StudentPlanSelectionParentRecord's own comment
+// in packages/shared.
+function toParentSelectionRecord(row: SelectionRow): StudentPlanSelectionParentRecord {
+  return {
+    id: row.id,
+    studentId: row.studentId,
+    termId: row.termId,
+    planId: row.planId,
+    status: row.status,
+    decidedAt: row.decidedAt ? row.decidedAt.toISOString() : null,
+    note: row.note,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
   };
 }
 
