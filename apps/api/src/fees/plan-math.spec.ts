@@ -1,5 +1,30 @@
 import { addDaysToDateString, computePlanPartAmounts, computePlanStatus, dbDateToDateString, resolveEffectivePlanId, type PlanPartDue } from "./plan-math";
 
+// v0.10 step 4 fix round (2026-12-21, item 8) — same seeded mulberry32
+// PRNG as payments-property.e2e-spec.ts, for the same reason: a bare
+// Math.random() makes a property-test failure irreproducible. Seeded
+// from PLAN_MATH_PROPERTY_SEED (falls back to a fixed default, logged
+// either way).
+function mulberry32(seed: number): () => number {
+  let t = seed >>> 0;
+  return () => {
+    t = (t + 0x6d2b79f5) >>> 0;
+    let r = Math.imul(t ^ (t >>> 15), 1 | t);
+    r = (r + Math.imul(r ^ (r >>> 7), 61 | r)) ^ r;
+    return ((r ^ (r >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const DEFAULT_SEED = 20261221;
+const envSeed = process.env.PLAN_MATH_PROPERTY_SEED;
+const SEED = envSeed !== undefined ? Number(envSeed) : DEFAULT_SEED;
+if (!Number.isFinite(SEED)) {
+  throw new Error(`PLAN_MATH_PROPERTY_SEED must be a finite number, got: ${JSON.stringify(envSeed)}`);
+}
+// eslint-disable-next-line no-console
+console.log(`[plan-math] seed=${SEED} (rerun with PLAN_MATH_PROPERTY_SEED=${SEED} to reproduce exactly; override to try a different sequence)`);
+const random = mulberry32(SEED);
+
 describe("dbDateToDateString / addDaysToDateString — SPEC_V0.10.md §4", () => {
   it("reads a @db.Date Date object via UTC getters, not local ones", () => {
     expect(dbDateToDateString(new Date(Date.UTC(2026, 8, 1)))).toBe("2026-09-01");
@@ -38,10 +63,10 @@ describe("computePlanPartAmounts — SPEC_V0.10.md §4", () => {
 
   it("property: for random totals and splits (that sum to 10000), the parts always sum to the total", () => {
     for (let i = 0; i < 200; i++) {
-      const partCount = 1 + Math.floor(Math.random() * 11); // 1..11 parts (plan cap is 12)
-      const totalKobo = BigInt(Math.floor(Math.random() * 10_000_000));
+      const partCount = 1 + Math.floor(random() * 11); // 1..11 parts (plan cap is 12)
+      const totalKobo = BigInt(Math.floor(random() * 10_000_000));
       // random shares that sum to exactly 10000
-      const cuts = Array.from({ length: partCount - 1 }, () => Math.floor(Math.random() * 10_000)).sort((a, b) => a - b);
+      const cuts = Array.from({ length: partCount - 1 }, () => Math.floor(random() * 10_000)).sort((a, b) => a - b);
       const bounds = [0, ...cuts, 10_000];
       const shareBasisPoints = bounds.slice(1).map((b, idx) => b - bounds[idx]).filter((bps) => bps >= 0);
       // Re-pad if filtering dropped a zero-width share so the length still matches partCount's intent.
@@ -50,10 +75,16 @@ describe("computePlanPartAmounts — SPEC_V0.10.md §4", () => {
       // but the arithmetic here must stay sound regardless — only the
       // SUM-to-10000 invariant this function actually relies on matters.
       const amounts = computePlanPartAmounts(totalKobo, shareBasisPoints);
-      const sum = amounts.reduce((a, b) => a + b, 0n);
-      expect(sum).toBe(totalKobo);
-      for (const amount of amounts) {
-        expect(amount).toBeGreaterThanOrEqual(0n);
+      try {
+        const sum = amounts.reduce((a, b) => a + b, 0n);
+        expect(sum).toBe(totalKobo);
+        for (const amount of amounts) {
+          expect(amount).toBeGreaterThanOrEqual(0n);
+        }
+      } catch (error) {
+        throw new Error(
+          `[seed=${SEED} iteration=${i}] rerun with PLAN_MATH_PROPERTY_SEED=${SEED} to reproduce exactly. Original: ${error instanceof Error ? error.message : String(error)}`,
+        );
       }
     }
   });

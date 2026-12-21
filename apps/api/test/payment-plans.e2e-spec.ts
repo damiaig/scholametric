@@ -282,6 +282,11 @@ describe("Payment plans (e2e) — SPEC_V0.10.md §4/§5/§6, v0.10 step 4", () =
         expect(response.status).toBe(403);
       }
     });
+
+    it("400s isDefault: true paired with isActive: false — a plan cannot be created as both the default and inactive", async () => {
+      const response = await createPlanViaApi(sunriseAdminToken, { isDefault: true, isActive: false });
+      expect(response.status).toBe(400);
+    });
   });
 
   describe("GET /fees/plans", () => {
@@ -372,6 +377,39 @@ describe("Payment plans (e2e) — SPEC_V0.10.md §4/§5/§6, v0.10 step 4", () =
         .send({ isActive: false });
       expect(deactivateAfterHandoff.status).toBe(200);
       expect(deactivateAfterHandoff.body.isActive).toBe(false);
+    });
+
+    it("409s making an INACTIVE plan the default (same final-state rule as deactivating the default, the other direction)", async () => {
+      const plan = await createPlanViaApi(sunriseAdminToken, { isActive: false });
+      const response = await request(app.getHttpServer()).patch(`/api/v1/fees/plans/${plan.body.id}`).set(auth(sunriseAdminToken)).send({ isDefault: true });
+      expect(response.status).toBe(409);
+    });
+
+    it("200s deactivating and un-defaulting a plan in the SAME PATCH (both land false — no conflict)", async () => {
+      const plan = await createPlanViaApi(sunriseAdminToken, { isDefault: true });
+      const response = await request(app.getHttpServer())
+        .patch(`/api/v1/fees/plans/${plan.body.id}`)
+        .set(auth(sunriseAdminToken))
+        .send({ isActive: false, isDefault: false });
+      expect(response.status).toBe(200);
+      expect(response.body.isActive).toBe(false);
+      expect(response.body.isDefault).toBe(false);
+    });
+
+    it("409s renaming into, or reactivating into, an active-name collision — not a raw 500", async () => {
+      const name = freshPlanName("PATCHDUP");
+      await createPlanViaApi(sunriseAdminToken, { name });
+
+      const other = await createPlanViaApi(sunriseAdminToken);
+      const renameCollision = await request(app.getHttpServer()).patch(`/api/v1/fees/plans/${other.body.id}`).set(auth(sunriseAdminToken)).send({ name });
+      expect(renameCollision.status).toBe(409);
+
+      const inactive = await createPlanViaApi(sunriseAdminToken, { name: freshPlanName("WASINACTIVE"), isActive: false });
+      const takenNameWhileReactivating = await request(app.getHttpServer())
+        .patch(`/api/v1/fees/plans/${inactive.body.id}`)
+        .set(auth(sunriseAdminToken))
+        .send({ name, isActive: true });
+      expect(takenNameWhileReactivating.status).toBe(409);
     });
 
     it("404s a nonexistent id; 404s cross-tenant", async () => {
@@ -598,6 +636,34 @@ describe("Payment plans (e2e) — SPEC_V0.10.md §4/§5/§6, v0.10 step 4", () =
         expect(response.status).toBe(403);
       }
     });
+
+    it("tenant isolation: a Hillcrest plan request never appears in Sunrise's list; cross-tenant PATCH is a 404", async () => {
+      const hillcrest = await prisma.school.findUniqueOrThrow({ where: { slug: "hillcrest" } });
+      const hillcrestTerm = await prisma.term.findFirstOrThrow({ where: { schoolId: hillcrest.id } });
+      const hillcrestAdminUser = await prisma.user.findFirstOrThrow({ where: { schoolId: hillcrest.id, email: "admin@hillcrest.test" } });
+      const hillcrestPlan = await createPlanViaApi(hillcrestAdminToken);
+      const hillcrestStudent = await createScratchStudent(hillcrest.id);
+
+      const hillcrestSelection = await prisma.studentPlanSelection.create({
+        data: {
+          schoolId: hillcrest.id,
+          studentId: hillcrestStudent,
+          termId: hillcrestTerm.id,
+          planId: hillcrestPlan.body.id,
+          requestedByUserId: hillcrestAdminUser.id,
+        },
+      });
+
+      const sunriseList = await request(app.getHttpServer()).get("/api/v1/fees/plan-requests?pageSize=100").set(auth(sunriseAdminToken));
+      expect(sunriseList.status).toBe(200);
+      expect(sunriseList.body.items.map((i: { id: string }) => i.id)).not.toContain(hillcrestSelection.id);
+
+      const crossTenantPatch = await request(app.getHttpServer())
+        .patch(`/api/v1/fees/plan-requests/${hillcrestSelection.id}`)
+        .set(auth(sunriseAdminToken))
+        .send({ status: "APPROVED" });
+      expect(crossTenantPatch.status).toBe(404);
+    });
   });
 
   describe("student_plan_selections guard trigger (DB layer)", () => {
@@ -630,6 +696,33 @@ describe("Payment plans (e2e) — SPEC_V0.10.md §4/§5/§6, v0.10 step 4", () =
       await expect(
         prisma.$executeRaw`UPDATE student_plan_selections SET plan_id = ${otherPlan.body.id}::uuid WHERE id = ${selection.body.id}::uuid`,
       ).rejects.toThrow(/identity columns .* are immutable/);
+    });
+
+    it("student_plan_selections_decision_shape_chk: decided_by_user_id/decided_at must be both null (REQUESTED) or both set (otherwise) — DB layer", async () => {
+      const plan = await createPlanViaApi(sunriseAdminToken);
+      const childId = await newChildWithChargeFor(family1);
+      const selection = await request(app.getHttpServer())
+        .post(`/api/v1/me/children/${childId}/fees/plan-requests`)
+        .set(auth(family1.parentToken))
+        .send({ termId: sunriseTermId, planId: plan.body.id });
+
+      // Still REQUESTED, but a raw UPDATE sets decided_at alone (bypassing
+      // the service entirely, and only touching a column the guard
+      // trigger's identity-columns check doesn't cover) — the shape CHECK
+      // must still reject it.
+      await expect(
+        prisma.$executeRaw`UPDATE student_plan_selections SET decided_at = now() WHERE id = ${selection.body.id}::uuid`,
+      ).rejects.toThrow(/student_plan_selections_decision_shape_chk/);
+
+      // A fresh INSERT, APPROVED from the start but with no decider/time
+      // set at all — the CHECK applies to INSERT too, not just UPDATE
+      // (unlike the guard trigger, which only fires BEFORE UPDATE).
+      await expect(prisma.$executeRaw`
+        INSERT INTO student_plan_selections
+          (id, school_id, student_id, term_id, plan_id, status, requested_by_user_id, created_at, updated_at)
+        VALUES
+          (gen_random_uuid(), ${sunriseId}::uuid, ${childId}::uuid, ${sunriseTermId}::uuid, ${plan.body.id}::uuid, 'APPROVED', ${sunriseAdminUserId}::uuid, now(), now())
+      `).rejects.toThrow(/student_plan_selections_decision_shape_chk/);
     });
   });
 
@@ -689,6 +782,8 @@ describe("Payment plans (e2e) — SPEC_V0.10.md §4/§5/§6, v0.10 step 4", () =
         .send({ termId: sunriseTermId, planId: plan.body.id });
       expect(first.status).toBe(201);
       expect(first.headers["idempotent-replayed"]).toBeUndefined();
+      expect(first.body.requestedByUserId).toBeUndefined();
+      expect(first.body.decidedByUserId).toBeUndefined();
 
       const auditCountBefore = await prisma.auditLog.count({ where: { entityId: first.body.id } });
 
@@ -741,6 +836,84 @@ describe("Payment plans (e2e) — SPEC_V0.10.md §4/§5/§6, v0.10 step 4", () =
         .set(auth(family1.parentToken))
         .send({ termId: sunriseTermId, planId: otherPlan.body.id });
       expect(second.status).toBe(201);
+    });
+
+    describe("fix round, item 7 — the replay path retries once if the conflicting REQUESTED row vanishes before the re-read", () => {
+      let originalHook: typeof FeesService.testHookAfterPlanSelectionConflictCaught;
+
+      beforeEach(() => {
+        originalHook = FeesService.testHookAfterPlanSelectionConflictCaught;
+      });
+
+      afterEach(() => {
+        FeesService.testHookAfterPlanSelectionConflictCaught = originalHook;
+      });
+
+      it("201s (not a raw 500) when the open REQUESTED row is decided in the window between the failed insert and the re-read", async () => {
+        const planA = await createPlanViaApi(sunriseAdminToken);
+        const planB = await createPlanViaApi(sunriseAdminToken);
+        const childId = await newChildWithChargeFor(family1);
+
+        const first = await request(app.getHttpServer())
+          .post(`/api/v1/me/children/${childId}/fees/plan-requests`)
+          .set(auth(family1.parentToken))
+          .send({ termId: sunriseTermId, planId: planA.body.id });
+        expect(first.status).toBe(201);
+
+        FeesService.testHookAfterPlanSelectionConflictCaught = async () => {
+          const decide = await request(app.getHttpServer())
+            .patch(`/api/v1/fees/plan-requests/${first.body.id}`)
+            .set(auth(sunriseAdminToken))
+            .send({ status: "REJECTED" });
+          expect(decide.status).toBe(200);
+        };
+
+        // planB conflicts with planA's still-REQUESTED row at INSERT time
+        // (the P2002 the hook is about), but by the time the re-read runs
+        // (inside the hook above), the row has just been REJECTED — the
+        // re-read finds nothing REQUESTED, so this retries the insert
+        // once and succeeds, rather than surfacing a raw 500.
+        const second = await request(app.getHttpServer())
+          .post(`/api/v1/me/children/${childId}/fees/plan-requests`)
+          .set(auth(family1.parentToken))
+          .send({ termId: sunriseTermId, planId: planB.body.id });
+        expect(second.status).toBe(201);
+        expect(second.headers["idempotent-replayed"]).toBeUndefined();
+        expect(second.body.planId).toBe(planB.body.id);
+        expect(second.body.id).not.toBe(first.body.id);
+      });
+
+      it("409s (not a raw 500) if the retry ALSO conflicts — a genuinely new REQUESTED row won the race in between", async () => {
+        const planA = await createPlanViaApi(sunriseAdminToken);
+        const planB = await createPlanViaApi(sunriseAdminToken);
+        const planC = await createPlanViaApi(sunriseAdminToken);
+        const childId = await newChildWithChargeFor(family1);
+
+        const first = await request(app.getHttpServer())
+          .post(`/api/v1/me/children/${childId}/fees/plan-requests`)
+          .set(auth(family1.parentToken))
+          .send({ termId: sunriseTermId, planId: planA.body.id });
+        expect(first.status).toBe(201);
+
+        FeesService.testHookAfterPlanSelectionConflictCaught = async () => {
+          const decide = await request(app.getHttpServer())
+            .patch(`/api/v1/fees/plan-requests/${first.body.id}`)
+            .set(auth(sunriseAdminToken))
+            .send({ status: "REJECTED" });
+          expect(decide.status).toBe(200);
+          const sneakIn = await request(app.getHttpServer())
+            .post(`/api/v1/me/children/${childId}/fees/plan-requests`)
+            .set(auth(family1.parentToken))
+            .send({ termId: sunriseTermId, planId: planC.body.id });
+          expect(sneakIn.status).toBe(201);
+        };
+
+        const second = await request(app.getHttpServer())
+          .post(`/api/v1/me/children/${childId}/fees/plan-requests`)
+          .set(auth(family1.parentToken))
+          .send({ termId: sunriseTermId, planId: planB.body.id });
+        expect(second.status).toBe(409);
+      });
     });
 
     it("404s a nonexistent/foreign-school planId or termId; 400s an INACTIVE plan or a term with no charges yet; 404s a child that isn't this parent's own", async () => {
@@ -820,6 +993,10 @@ describe("Payment plans (e2e) — SPEC_V0.10.md §4/§5/§6, v0.10 step 4", () =
       expect(list.status).toBe(200);
       expect(list.body.items[0].id).toBe(second.body.id);
       expect(list.body.items.map((i: { id: string }) => i.id)).toContain(first.body.id);
+      for (const item of list.body.items) {
+        expect(item.requestedByUserId).toBeUndefined();
+        expect(item.decidedByUserId).toBeUndefined();
+      }
     });
 
     it("401s unauthenticated; 403s TEACHER, BURSAR, SCHOOL_ADMIN, STUDENT", async () => {
@@ -831,6 +1008,14 @@ describe("Payment plans (e2e) — SPEC_V0.10.md §4/§5/§6, v0.10 step 4", () =
         const response = await request(app.getHttpServer()).get(`/api/v1/me/children/${childId}/fees/plan-requests`).set(auth(token));
         expect(response.status).toBe(403);
       }
+    });
+
+    it("404s a GET for a child that belongs to a DIFFERENT parent, not just a nonexistent one", async () => {
+      const family2 = await setupFamily("B");
+      const otherFamilysChild = await newChildWithChargeFor(family2);
+
+      const response = await request(app.getHttpServer()).get(`/api/v1/me/children/${otherFamilysChild}/fees/plan-requests`).set(auth(family1.parentToken));
+      expect(response.status).toBe(404);
     });
   });
 

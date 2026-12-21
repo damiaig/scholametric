@@ -1948,6 +1948,15 @@ model PaymentPlanPart {
 // partial unique index (raw SQL) keeps the Admin's queue unambiguous;
 // a REJECTED row never blocks a new REQUESTED one for the same
 // student+term.
+//
+// decidedByUserId/decidedAt are tied to status by a raw CHECK
+// (student_plan_selections_decision_shape_chk, fix-round migration,
+// 2026-12-21): both NULL iff REQUESTED, both NOT NULL otherwise — the
+// service already only ever sets them together, but this makes it a DB
+// guarantee, not just an app-level habit. decidedBy's FK is
+// onDelete: Restrict (changed from Prisma's default SET NULL in the
+// same fix-round migration) so it can never silently drift out of sync
+// with that CHECK if a decider's User row were ever deleted.
 enum StudentPlanSelectionStatus {
   REQUESTED
   APPROVED
@@ -1973,7 +1982,7 @@ model StudentPlanSelection {
   term        Term        @relation(fields: [termId], references: [id], onDelete: Restrict)
   plan        PaymentPlan @relation(fields: [planId], references: [id], onDelete: Restrict)
   requestedBy User        @relation("PlanSelectionRequestedBy", fields: [requestedByUserId], references: [id])
-  decidedBy   User?       @relation("PlanSelectionDecidedBy", fields: [decidedByUserId], references: [id])
+  decidedBy   User?       @relation("PlanSelectionDecidedBy", fields: [decidedByUserId], references: [id], onDelete: Restrict)
 
   @@index([schoolId, studentId, termId])
   @@map("student_plan_selections")

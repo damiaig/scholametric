@@ -501,26 +501,35 @@ export const paymentPlanPartInputSchema = z.object({
 });
 export type PaymentPlanPartInput = z.infer<typeof paymentPlanPartInputSchema>;
 
-export const createPaymentPlanSchema = z.object({
-  name: z.string().trim().min(1, "A plan name is required.").max(MAX_PAYMENT_PLAN_NAME_LENGTH),
-  isDefault: z.boolean().optional(),
-  isActive: z.boolean().optional(),
-  parts: z
-    .array(paymentPlanPartInputSchema)
-    .min(1, "At least one part is required.")
-    .max(MAX_PAYMENT_PLAN_PARTS, `At most ${MAX_PAYMENT_PLAN_PARTS} parts are allowed.`)
-    .refine(
-      (parts) => parts.reduce((sum, p) => sum + p.shareBasisPoints, 0) === PAYMENT_PLAN_TOTAL_BASIS_POINTS,
-      "The parts' shares must add up to exactly 10000 basis points (100%).",
-    ),
-});
+export const createPaymentPlanSchema = z
+  .object({
+    name: z.string().trim().min(1, "A plan name is required.").max(MAX_PAYMENT_PLAN_NAME_LENGTH),
+    isDefault: z.boolean().optional(),
+    isActive: z.boolean().optional(),
+    parts: z
+      .array(paymentPlanPartInputSchema)
+      .min(1, "At least one part is required.")
+      .max(MAX_PAYMENT_PLAN_PARTS, `At most ${MAX_PAYMENT_PLAN_PARTS} parts are allowed.`)
+      .refine(
+        (parts) => parts.reduce((sum, p) => sum + p.shareBasisPoints, 0) === PAYMENT_PLAN_TOTAL_BASIS_POINTS,
+        "The parts' shares must add up to exactly 10000 basis points (100%).",
+      ),
+  })
+  .refine((data) => !(data.isDefault === true && data.isActive === false), {
+    message: "A plan cannot be both the default and inactive.",
+  });
 export type CreatePaymentPlanInput = z.infer<typeof createPaymentPlanSchema>;
 
 // `parts`, if present, wholesale-replaces the plan's existing parts —
 // only reachable while the plan has zero selections referencing it
-// (FeesService.updatePlan, under a row lock); otherwise a 409. isActive:
-// false is rejected (409) while isDefault is still true on this same
-// plan — the default must move to another plan first.
+// (FeesService.updatePlan, under a row lock); otherwise a 409. The
+// plan's FINAL isActive/isDefault (each field merged with whatever the
+// row already holds if omitted here) can never be isDefault: true with
+// isActive: false — since this schema can't see the row's current
+// values, that cross-field check is the service's job, not this one's;
+// this schema only rejects the input shape that's unambiguously wrong
+// on its own (isDefault: true explicitly paired with isActive: false in
+// the SAME request).
 export const updatePaymentPlanSchema = z
   .object({
     name: z.string().trim().min(1).max(MAX_PAYMENT_PLAN_NAME_LENGTH).optional(),
@@ -536,11 +545,16 @@ export const updatePaymentPlanSchema = z
       )
       .optional(),
   })
-  .refine((data) => Object.values(data).some((v) => v !== undefined), { message: "At least one field must be provided." });
+  .refine((data) => Object.values(data).some((v) => v !== undefined), { message: "At least one field must be provided." })
+  .refine((data) => !(data.isDefault === true && data.isActive === false), {
+    message: "A plan cannot be both the default and inactive.",
+  });
 export type UpdatePaymentPlanInput = z.infer<typeof updatePaymentPlanSchema>;
 
+// No `id` — a plan's parts are wholesale-replaced on every edit, never
+// patched individually, so they have no stable cross-referenced
+// identity; `position` is the only thing that orders them.
 export interface PaymentPlanPartRecord {
-  id: string;
   position: number;
   shareBasisPoints: number;
   dueOffsetDays: number;
@@ -588,6 +602,24 @@ export interface StudentPlanSelectionRecord {
   status: StudentPlanSelectionStatus;
   requestedByUserId: string;
   decidedByUserId: string | null;
+  decidedAt: string | null;
+  note: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+// Trimmed shape for a parent's own view of their child's plan requests
+// (POST/GET /me/children/:id/fees/plan-requests) — omits
+// requestedByUserId/decidedByUserId (staff-only identity fields; the
+// parent already knows they're the requester, and who on staff decided
+// it isn't their business), same "parent view hides staff-only fields"
+// precedent as PaymentPlanParentRecord/SchoolPaymentDetailParentRecord.
+export interface StudentPlanSelectionParentRecord {
+  id: string;
+  studentId: string;
+  termId: string;
+  planId: string;
+  status: StudentPlanSelectionStatus;
   decidedAt: string | null;
   note: string | null;
   createdAt: string;

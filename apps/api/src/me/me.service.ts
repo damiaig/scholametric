@@ -29,7 +29,7 @@ import type { CreatePaymentNoticeDto } from "../fees/dto/create-payment-notice.d
 import type { CreatePlanSelectionDto } from "../fees/dto/create-plan-selection.dto";
 import type { PaginationQueryDto } from "../common/pagination/pagination-query.dto";
 import type { Paginated } from "../common/pagination/paginate";
-import type { PaymentNoticeRecord, PaymentPlanParentRecord, SchoolPaymentDetailParentRecord, StudentPlanSelectionRecord } from "@scholametric/shared";
+import type { PaymentNoticeRecord, PaymentPlanParentRecord, SchoolPaymentDetailParentRecord, StudentPlanSelectionParentRecord } from "@scholametric/shared";
 
 export interface MyClassTeacherOfEntry {
   classArmId: string;
@@ -551,12 +551,12 @@ export class MeService {
     user: AuthenticatedUser,
     childId: string,
     dto: CreatePlanSelectionDto,
-  ): Promise<{ record: StudentPlanSelectionRecord; replayed: boolean }> {
+  ): Promise<{ record: StudentPlanSelectionParentRecord; replayed: boolean }> {
     await this.assertChildBelongsToCaller(user.userId, childId);
     return this.feesService.createPlanSelection(childId, dto, user);
   }
 
-  async listChildPlanSelections(userId: string, childId: string, query: PaginationQueryDto): Promise<Paginated<StudentPlanSelectionRecord>> {
+  async listChildPlanSelections(userId: string, childId: string, query: PaginationQueryDto): Promise<Paginated<StudentPlanSelectionParentRecord>> {
     await this.assertChildBelongsToCaller(userId, childId);
     return this.feesService.listPlanSelectionsForStudent(childId, query);
   }

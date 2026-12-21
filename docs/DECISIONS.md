@@ -10317,21 +10317,12 @@ child for a term, staff-decided).
    (`updateMany`, checked via its row count) resolves the double-decide race entirely on
    Postgres's own row-update atomicity.
 
-6. **A residual, accepted gap in `updatePlan`'s deactivate-the-default check** (accepted,
-   not fixed) — when `dto.isActive === false` and `dto.parts` is absent, the check that reads
-   `current.isDefault` uses a plain `findUniqueOrThrow`, not a locked read (no row lock is
-   taken for that branch at all). Two concurrent requests racing on this specific check could
-   theoretically both pass it before either commits, surfacing as a raw, untranslated
-   `payment_plans_shape_chk` violation instead of a clean `409`. Low-probability, admin-only,
-   not one of the three seams the step 4 plan called out for a deterministic test — logged to
-   `docs/BACKLOG.md` instead of adding a fourth lock nobody asked for.
-
-7. **The default flip's resolution is live, not snapshotted** (confirmed) — a student with
+6. **The default flip's resolution is live, not snapshotted** (confirmed) — a student with
    no `APPROVED` selection resolves to "whichever plan is currently `is_default`." Flipping
    the default immediately changes every such student's effective due dates; there is no
    per-student pinning of "the default as it stood when I enrolled."
 
-8. **`PaymentPlan`/`PaymentPlanPart` carry no authorship columns** (confirmed) — `createPlan`/
+7. **`PaymentPlan`/`PaymentPlanPart` carry no authorship columns** (confirmed) — `createPlan`/
    `updatePlan` take no `currentUser` parameter at all, matching `FeeSchedule`'s own
    precedent (a fees table with no `createdBy`/`updatedBy` columns omits the parameter
    entirely rather than accepting-and-ignoring it).
@@ -10352,3 +10343,67 @@ child for a term, staff-decided).
   concurrent decides match and write — 3/3 mutated runs failed (the DB guard trigger still
   caught the second write, but as a raw 500 instead of a clean 409), 4/4 restored runs
   passed.
+
+## 2026-12-21 — v0.10 step 4 fix round
+
+1. **`updatePlan` now translates a unique-constraint violation on the name into a clean 409**
+   (confirmed) — previously only `createPlan` did; renaming or reactivating a plan into an
+   active-name collision raised a raw, untranslated `500`. Same `throwIfUniqueConstraint`
+   helper, same message, wrapped around the whole locked transaction.
+
+2. **`updatePlan`'s plan-row `FOR UPDATE` lock is now unconditional, and the deactivate/
+   make-default check is now a single "final merged state" rule** (confirmed) — superseded
+   the 2026-12-21 note above about a residual, accepted race in that check (the lock was only
+   taken when `dto.parts` was present, so the isDefault/isActive check read an unlocked row).
+   Now: `finalIsActive = dto.isActive ?? current.isActive`, `finalIsDefault = dto.isDefault ??
+   current.isDefault`, and `finalIsDefault && !finalIsActive` is the one 409 condition —
+   covering "deactivate the current default" and "make an inactive plan default" with the same
+   check. `createPlan` gets the input-level case (`isDefault: true` + explicit `isActive:
+   false` in one request) as a `400` instead, since there's no existing row to merge against.
+
+3. **The default-flip mutation test's barrier genuinely depends on real interleaving**
+   (confirmed, item 9) — it passes every time the lock is in place, because the lock itself
+   makes the two PATCHes' paths through `updatePlan` fully deterministic (one fully commits
+   before the other can even acquire it); the test's two-sided barrier only matters for
+   exposing what happens WITHOUT the lock. This is expected, not a weakness in the test — see
+   the mutation-check block above for the actual failing/passing counts.
+
+4. **Parent-facing selection records omit `requestedByUserId`/`decidedByUserId`** (confirmed,
+   item 3) — new `StudentPlanSelectionParentRecord` (packages/shared), used by
+   `createPlanSelection`/`listPlanSelectionsForStudent`. Staff-facing routes
+   (`listPlanRequests`/`decidePlanRequest`) keep the full `StudentPlanSelectionRecord` — the
+   requester/decider's identity is staff's business, not something to echo back to the parent
+   who already knows they made the request.
+
+5. **`PaymentPlanPartRecord` drops `id`** (confirmed, item 4) — parts have no stable,
+   cross-referenced identity (wholesale-replaced on every edit, never patched individually);
+   `position` is the only thing that orders them. Removed from the type, both mappers, and
+   `docs/API.md`.
+
+6. **`createPlanSelection`'s replay path retries once instead of ever surfacing a raw 500**
+   (confirmed, item 7) — if the `REQUESTED` row that caused the `P2002` was decided (or
+   otherwise stopped being `REQUESTED`) in the window between the failed insert and the
+   re-read, the re-read finds nothing, the partial unique index no longer blocks a fresh
+   insert, and the retry succeeds. A second conflict on the retry (a genuinely new `REQUESTED`
+   row won the race in between) is a clean `409`, not a second retry — no unbounded looping.
+   New test seam: `testHookAfterPlanSelectionConflictCaught`.
+
+7. **`student_plan_selections_decision_shape_chk`** (new, item 6) — `decided_by_user_id`/
+   `decided_at` are both `NULL` iff `status = 'REQUESTED'`, both `NOT NULL` otherwise, now a
+   raw DB `CHECK`, not just an app-level habit (the service already only ever set them
+   together). `decided_by_user_id`'s FK changed from Prisma's default `ON DELETE SET NULL` to
+   `ON DELETE RESTRICT` in the same migration, so a deleted decider's `User` row can never
+   silently null out a decided row's own history instead of being blocked outright.
+
+**Mutation checks, this fix round** — none of items 1-7 touch a NEW lock; `updatePlan`'s
+`FOR UPDATE` lock was made unconditional (a scope change, not a new mechanism). Removing the
+`FOR UPDATE` clause and running the plan-part-immutability and default-flip seam tests together,
+3x: the plan-part-immutability test failed all 3 runs (200 instead of the expected 409), while
+the default-flip test passed unaffected all 3 runs, as expected — it depends on the separate
+`planDefaultLockKey` advisory lock, not this row lock. Restoring the clause: both tests passed
+4/4.
+
+**Migration proofs, this fix round**: shadow diff (`scholametric_shadow_fix4`, exit code 2,
+only the recurring trigram false positive) and fresh-DB deploy (`scholametric_fresh_fix4`,
+"All migrations have been successfully applied.") both passed; both scratch databases
+dropped afterward.
