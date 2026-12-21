@@ -468,60 +468,51 @@ describe("Payment plans (e2e) — SPEC_V0.10.md §4/§5/§6, v0.10 step 4", () =
   });
 
   describe("deterministic concurrency — default flip (advisory lock)", () => {
-    let originalHook: typeof FeesService.testHookAfterPlanDefaultLockAcquired;
+    let originalHook: typeof FeesService.testHookBeforePlanDefaultLockAttempt;
 
     beforeEach(() => {
-      originalHook = FeesService.testHookAfterPlanDefaultLockAcquired;
+      originalHook = FeesService.testHookBeforePlanDefaultLockAttempt;
     });
 
     afterEach(() => {
-      FeesService.testHookAfterPlanDefaultLockAcquired = originalHook;
+      FeesService.testHookBeforePlanDefaultLockAttempt = originalHook;
     });
 
-    it("[deterministic] two concurrent 'make me default' PATCHes both 200; exactly one plan ends up is_default true, never a raw 500", async () => {
+    it("[deterministic] two concurrent 'make me default' PATCHes, held at a barrier then released together: both 200, exactly one plan ends up is_default true, never a raw 500", async () => {
       const planA = await createPlanViaApi(sunriseAdminToken, { isDefault: true });
       const planB = await createPlanViaApi(sunriseAdminToken);
+      const planC = await createPlanViaApi(sunriseAdminToken);
 
-      let hookEnteredAt = 0;
-      let hookReleasedAt = 0;
-      FeesService.testHookAfterPlanDefaultLockAcquired = async () => {
-        hookEnteredAt = Date.now();
-        await new Promise((resolve) => setTimeout(resolve, 400));
-        hookReleasedAt = Date.now();
+      // Barrier BEFORE either transaction even attempts the advisory
+      // lock — a fixed delay placed AFTER lock acquisition would be
+      // meaningless here, since with the real lock only one caller can
+      // ever be inside that later point at a time. Holding both here
+      // and releasing together forces their lock-acquire-then-flip
+      // sequences to race for real.
+      let waitingCount = 0;
+      let releaseBarrier!: () => void;
+      const barrier = new Promise<void>((resolve) => {
+        releaseBarrier = resolve;
+      });
+      FeesService.testHookBeforePlanDefaultLockAttempt = async () => {
+        waitingCount += 1;
+        if (waitingCount === 2) {
+          releaseBarrier();
+        }
+        await barrier;
       };
 
-      const firstPromise = request(app.getHttpServer())
-        .patch(`/api/v1/fees/plans/${planB.body.id}`)
-        .set(auth(sunriseAdminToken))
-        .send({ isDefault: true })
-        .then((res) => res);
-
-      const seamDeadline = Date.now() + 10_000;
-      while (hookEnteredAt === 0 && Date.now() < seamDeadline) {
-        await new Promise((resolve) => setTimeout(resolve, 5));
-      }
-      expect(hookEnteredAt).toBeGreaterThan(0);
-
-      const planC = await createPlanViaApi(sunriseAdminToken);
-      let secondResolvedAt = 0;
-      const secondPromise = request(app.getHttpServer())
-        .patch(`/api/v1/fees/plans/${planC.body.id}`)
-        .set(auth(sunriseAdminToken))
-        .send({ isDefault: true })
-        .then((res) => {
-          secondResolvedAt = Date.now();
-          return res;
-        });
-
-      const [firstRes, secondRes] = await Promise.all([firstPromise, secondPromise]);
+      const [firstRes, secondRes] = await Promise.all([
+        request(app.getHttpServer()).patch(`/api/v1/fees/plans/${planB.body.id}`).set(auth(sunriseAdminToken)).send({ isDefault: true }),
+        request(app.getHttpServer()).patch(`/api/v1/fees/plans/${planC.body.id}`).set(auth(sunriseAdminToken)).send({ isDefault: true }),
+      ]);
 
       expect(firstRes.status).toBe(200);
       expect(secondRes.status).toBe(200);
-      expect(secondResolvedAt).toBeGreaterThanOrEqual(hookReleasedAt);
 
       const defaults = await prisma.paymentPlan.findMany({ where: { schoolId: sunriseId, isDefault: true } });
       expect(defaults).toHaveLength(1);
-      expect(defaults[0].id).toBe(planC.body.id); // lock-serialized second writer wins, same last-writer-wins shape as everywhere else in this module
+      expect([planB.body.id, planC.body.id]).toContain(defaults[0].id); // whichever actually won the lock-acquire race
 
       const originalDefault = await prisma.paymentPlan.findUniqueOrThrow({ where: { id: planA.body.id } });
       expect(originalDefault.isDefault).toBe(false);

@@ -211,14 +211,29 @@ export class FeesService {
   // v0.10 step 4 — TEST SEAM, no-op in production. Called from
   // updatePlan, right after the planDefaultLockKey advisory lock
   // (lock-keys.ts) is acquired, before the unset-old-default/set-new-
-  // default pair. Lets a test pause TWO concurrent "make me the
-  // default" PATCHes at this exact point and release them one at a
-  // time, proving the lock serializes them into a clean sequence (both
-  // 200, exactly one plan ends up is_default: true, never a raw 500
-  // from the partial unique index) rather than letting both read "no
-  // current default" and race into a constraint violation. See
+  // default pair. Lets a test pause a "make me the default" PATCH at
+  // this exact point to observe lock-acquisition ordering. See
   // updatePlan's own call site.
   static testHookAfterPlanDefaultLockAcquired: () => Promise<void> = async () => {};
+
+  // v0.10 step 4 — TEST SEAM, no-op in production. Called from
+  // createPlan/updatePlan's isDefault branch, BEFORE the
+  // planDefaultLockKey advisory lock attempt — i.e. before either
+  // transaction has done anything serializing. A test uses this as a
+  // BARRIER (same shape as testHookBeforePlanRequestDecisionUpdate):
+  // it holds BOTH of two concurrent "make me default" calls here, then
+  // releases both at once, so their two lock-acquire-then-flip
+  // sequences race for real rather than one being staggered well clear
+  // of the other by an artificial delay (which would hide whether the
+  // lock is actually doing anything — a fixed delay AFTER the lock is
+  // acquired dominates ordering by itself, regardless of whether the
+  // lock exists, since by construction only one caller can even be
+  // inside that later hook at a time). With the lock, both still
+  // resolve 200 with exactly one is_default: true; without it, the
+  // flips can race into a genuine partial-unique-index violation (a
+  // raw 500) or a transient double-default. See createPlan/updatePlan's
+  // own call sites.
+  static testHookBeforePlanDefaultLockAttempt: () => Promise<void> = async () => {};
 
   // v0.10 step 4 — TEST SEAM, no-op in production. Called from
   // decidePlanRequest, after the pre-read (404 check) but BEFORE the
@@ -1774,6 +1789,7 @@ export class FeesService {
     try {
       const created = await runLockedTransaction(this.prisma, async (tx) => {
         if (dto.isDefault) {
+          await FeesService.testHookBeforePlanDefaultLockAttempt();
           await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${planDefaultLockKey(schoolId)}))`;
           await FeesService.testHookAfterPlanDefaultLockAcquired();
           await tx.paymentPlan.updateMany({ where: forSchool(schoolId, { isDefault: true }), data: { isDefault: false } });
@@ -1863,6 +1879,7 @@ export class FeesService {
       }
 
       if (dto.isDefault === true) {
+        await FeesService.testHookBeforePlanDefaultLockAttempt();
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${planDefaultLockKey(schoolId)}))`;
         await FeesService.testHookAfterPlanDefaultLockAcquired();
         await tx.paymentPlan.updateMany({ where: forSchool(schoolId, { isDefault: true, NOT: { id } }), data: { isDefault: false } });
