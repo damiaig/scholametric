@@ -3073,16 +3073,17 @@ no separate parent-only method, matching Homework's own precedent. **Response `2
 
 ---
 
-## Fees (v0.10 steps 1-3d, SPEC_V0.10.md §3/§4/§5/§6)
+## Fees (v0.10 steps 1-4, SPEC_V0.10.md §3/§4/§5/§6)
 
-Module `fees` (plus three parent-facing routes under `me`). Step 1: schedules + the
+Module `fees` (plus six parent-facing routes under `me`). Step 1: schedules + the
 Bursar's own student lookup. Step 2: charge generation and the ledger (adjustments,
 balance/FIFO read). Step 3a: payments, receipt numbering, and the reversal endpoint
 (PAYMENT and ADJUSTMENT only). Step 3b: refunds, and the REFUND branch of the reversal
 endpoint. Step 3c: payment notices. Step 3d: school payment details (this school's own
-bank account(s) for parent transfers). Plans and reports land in Steps 4-5. See
-`PATCH /students/:id/residency` and `PATCH /schools/:id/has-boarding` above, both part
-of Step 1.
+bank account(s) for parent transfers). Step 4: payment plans (installment schedules a
+school defines, a parent requests onto a child, staff approve/reject). Reports land in
+Step 5. See `PATCH /students/:id/residency` and `PATCH /schools/:id/has-boarding` above,
+both part of Step 1.
 
 ### `GET /fees/students?search=&page=&pageSize=`
 
@@ -3544,6 +3545,120 @@ here once written (decided 2026-12-20).
 deliberately omits `isActive` (every row returned here already is active, so the flag
 is redundant) and `createdByUserId`/`updatedByUserId` (staff-only, same "parent view
 hides staff-only fields" precedent as `PaymentNoticeRecord`).
+
+### `GET /fees/plans?page=&pageSize=` (v0.10 step 4, SPEC_V0.10.md §4/§5/§6)
+
+`PROPRIETOR`, `SCHOOL_ADMIN`, or `BURSAR` — same tier as the schedule/payment-detail
+reads elsewhere in this module. Every plan for this school, **active and inactive**,
+ordered inactive-last then alphabetically (`isActive desc, name asc`, tiebreak `id asc`).
+**Response `200`**: `{ items: PaymentPlanRecord[], total, page, pageSize }`, each item
+`{ id, name, isDefault, isActive, parts: PaymentPlanPartRecord[], createdAt, updatedAt }`,
+`parts` ordered by `position` ascending, each `{ shareBasisPoints, dueOffsetDays }` (parts
+have no stable id of their own — a plan's parts are wholesale-replaced on edit, never
+patched individually).
+
+### `POST /fees/plans` (v0.10 step 4)
+
+`PROPRIETOR`/`SCHOOL_ADMIN` only. Body: `{ name, isDefault?, isActive?, parts: [{
+shareBasisPoints, dueOffsetDays }, ...] }`. `name` trimmed, 1-60 chars. `parts`: 1-12
+entries, each `shareBasisPoints` an integer 1-10000, `dueOffsetDays` an integer ≥ 0; the
+shares across all parts **must sum to exactly 10000** (100%) — checked by the DTO, by a
+Zod schema in `packages/shared`, and re-checked by the service inside its own
+transaction (three independent checks, deliberately not a DB trigger — see
+`docs/DECISIONS.md`). `isActive` defaults `true`. `isDefault` defaults `false`; setting it
+`true` atomically unsets any other active plan's default flag in this school under an
+advisory lock (`planDefaultLockKey`, `lock-keys.ts`) — see the concurrency note under
+`PATCH /fees/plans/:id` below, which applies identically here. `409` ("An active plan
+with this name already exists.") on an active-name collision in this school — a partial
+unique index on `(school_id, name) WHERE is_active`, same shape as payment details' label
+uniqueness; the same name is fine across two schools or against an inactive plan. Writes
+an `audit_logs` row (`"paymentPlan"`/`"create"`).
+
+### `PATCH /fees/plans/:id` (v0.10 step 4)
+
+`PROPRIETOR`/`SCHOOL_ADMIN` only. Body: every field optional (`name`, `isDefault`,
+`isActive`, `parts`) — `400` on an entirely empty body. `parts`, if present, replaces the
+plan's parts wholesale (same 1-12/sum-to-10000 validation as `POST`) and **requires the
+plan to have zero selections referencing it** — `409` ("This plan's parts cannot be
+edited once any selection references it.") once even a single `REQUESTED`
+`StudentPlanSelection` points at this plan; a plan's parts are meant to be immutable the
+moment anyone has committed to them. Deactivating (`isActive: false`) the school's
+current default plan is blocked — `409` — rather than silently leaving the school with
+no default (decided 2026-12-21, see `docs/DECISIONS.md`); make a different plan default
+first. `404` if the plan doesn't exist in this school (cross-tenant included).
+
+**Lock order, when both a parts edit and a default flip are requested in the same PATCH**:
+the plan row's own real row lock (`SELECT ... FOR UPDATE`, taken only when `parts` is
+present) is acquired **first**, the `planDefaultLockKey` advisory lock (taken only when
+`isDefault: true`) **second** — fixed, never reversed, and never combined with this
+module's other three advisory lock keys. The row lock is what makes `parts` immutability
+race-proof against a concurrent `POST /me/children/:id/fees/plan-requests` (which takes a
+`FOR SHARE` lock on the same row while inserting its selection); the advisory lock is
+what makes two concurrent "make me default" PATCHes resolve to a clean `200`/`200` with
+exactly one plan ending up `is_default: true`, instead of racing into a raw `500` from
+the partial unique index. Both seams are deterministic, mutation-checked e2e tests (see
+`payment-plans.e2e-spec.ts`). **Response**: `200` with the updated `PaymentPlanRecord`.
+Writes an `audit_logs` row (`"paymentPlan"`/`"update"`).
+
+### `GET /fees/plan-requests?status=&termId=&studentId=&page=&pageSize=` (v0.10 step 4)
+
+`PROPRIETOR`/`SCHOOL_ADMIN` only — one tier narrower than the plan list above (Bursar
+does not see plan requests yet; deferred, see `docs/BACKLOG.md`). Optional filters:
+`status` (`REQUESTED`/`APPROVED`/`REJECTED`), `termId`, `studentId`. **Response `200`**:
+`{ items: StudentPlanSelectionRecord[], total, page, pageSize }`, newest first
+(`createdAt desc`, tiebreak `id desc`). Each item `{ id, studentId, termId, planId,
+status, requestedByUserId, decidedByUserId, decidedAt, note, createdAt, updatedAt }`.
+
+### `PATCH /fees/plan-requests/:id` (v0.10 step 4)
+
+`PROPRIETOR`/`SCHOOL_ADMIN` only. Body: `{ status: "APPROVED" | "REJECTED", note? }`
+(`note` trimmed, ≤500 chars, blank stored as `null`). `REQUESTED` → `APPROVED`/`REJECTED`
+exactly once — `409` ("This plan request has already been decided.") on a second decide.
+**No lock**: resolved entirely by a single atomic `UPDATE ... WHERE status = 'REQUESTED'`
+(`updateMany`, checked via its row count), the same shape `PaymentNotice`'s original
+reject path uses — two concurrent decides on the same request race for real at the
+database's own row-update atomicity, with exactly one winning `200` and the other a clean
+`409` (deterministic, mutation-checked e2e test: a true two-sided barrier releases both
+calls into their UPDATE statements simultaneously). **Approving a request is allowed even
+if its plan was deactivated in the meantime** — deactivation only blocks *new* requests
+from choosing a plan (`POST /me/children/:id/fees/plan-requests` below), never a decision
+on one already pending (decided 2026-12-21). `404` if the request doesn't exist in this
+school. **Response**: `200` with the updated `StudentPlanSelectionRecord`. Writes an
+`audit_logs` row (`"studentPlanSelection"`/`"decide"`).
+
+### `POST /me/children/:childId/fees/plan-requests` (v0.10 step 4)
+
+`PARENT` only, for one of the caller's own children (`404` otherwise, same as every
+other `/me/children/:childId/...` route). Body: `{ termId, planId, note? }`. `404` if
+`termId`/`planId` don't exist in this school (including a foreign school's plan — never
+leaked as a `409`/`403`). `400` if the plan is inactive, or if the term has no charges
+yet for this student (no `CHARGE` ledger entry — a plan only makes sense once there's
+something to split). **Content-idempotent create**: the same student+term+plan, while a
+`REQUESTED` row for that student+term is still open, replays the existing row —
+`201` + `Idempotent-Replayed: true` header, same `id` — rather than erroring (insert-first,
+catch the partial unique index's `P2002`, re-read, compare `planId`). A **different**
+plan while one is open is a genuine `409`. A `REJECTED` request never blocks a new
+`REQUESTED` one for the same student+term — only one `REQUESTED` row may exist at a time
+per `(school, student, term)` (partial unique index), but any number of historical
+`REJECTED`/`APPROVED` rows may coexist. **Response `201`**: the created (or replayed)
+`StudentPlanSelectionRecord`. This route, like `createChildPaymentNotice`, carries no
+`@Audit()` decorator — no `audit_logs` row is written for it at all, on either the first
+create or a replay.
+
+### `GET /me/children/:childId/fees/plan-requests?page=&pageSize=` (v0.10 step 4)
+
+`PARENT` only, for one of the caller's own children (`404` otherwise). **Response `200`**:
+`{ items: StudentPlanSelectionRecord[], total, page, pageSize }`, this child's full
+request history across every status, newest first (`createdAt desc`, tiebreak `id desc`).
+
+### `GET /me/payment-plans?page=&pageSize=` (v0.10 step 4)
+
+`PARENT` only. **Active plans only**, school-wide (no `childId` — every plan in this
+school is visible to every parent in it, same shape as `GET /me/payment-details`).
+**Response `200`**: `{ items: PaymentPlanParentRecord[], total, page, pageSize }`, each
+item `{ id, name, parts: PaymentPlanPartRecord[] }` — deliberately omits `isDefault` and
+the timestamps (staff-only fields, same "parent view is trimmed" precedent as
+`SchoolPaymentDetailParentRecord`).
 
 ---
 
