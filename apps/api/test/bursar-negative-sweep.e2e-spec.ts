@@ -91,6 +91,13 @@ describe("BURSAR negative sweep (e2e) — SPEC_V0.10.md §5", () => {
     // below).
     { method: "post", path: "/api/v1/fees/payment-details", body: {} },
     { method: "patch", path: `/api/v1/fees/payment-details/${FAKE_ID}`, body: {} },
+    // v0.10 step 4 — §5's table: creating/editing a payment plan, and
+    // deciding a plan request, are Admin/Proprietor only, never Bursar
+    // (unlike reading the plan list, which IS Bursar-reachable — see
+    // FEES_BURSAR_READABLE_ROUTES below).
+    { method: "post", path: "/api/v1/fees/plans", body: {} },
+    { method: "patch", path: `/api/v1/fees/plans/${FAKE_ID}`, body: {} },
+    { method: "patch", path: `/api/v1/fees/plan-requests/${FAKE_ID}`, body: {} },
   ];
 
   it.each(WRITE_ROUTES)("$method $path is 403 for a BURSAR token", async ({ method, path, body }) => {
@@ -149,6 +156,12 @@ describe("BURSAR negative sweep (e2e) — SPEC_V0.10.md §5", () => {
     // Proprietor-only — deliberately absent from this list, so the
     // generic sweep below still 403s it for Bursar).
     "/api/v1/fees/payment-details",
+    // v0.10 step 4 — Bursar reads the plan list (same tier as the
+    // schedules/payment-details reads above), but NOT plan requests
+    // (/api/v1/fees/plan-requests stays Admin/Proprietor-only —
+    // deliberately absent from this list, so the generic sweep below
+    // still 403s it for Bursar).
+    "/api/v1/fees/plans",
   ];
 
   function discoverGetPaths(app: INestApplication): string[] {
@@ -230,6 +243,11 @@ describe("BURSAR negative sweep (e2e) — SPEC_V0.10.md §5", () => {
     // only, never Bursar (unlike reading the list).
     { method: "post", path: "/api/v1/fees/payment-details" },
     { method: "patch", path: `/api/v1/fees/payment-details/${FAKE_ID}` },
+    // v0.10 step 4 — creating/editing a payment plan, and deciding a
+    // plan request, are Admin/Proprietor only, never Bursar.
+    { method: "post", path: "/api/v1/fees/plans" },
+    { method: "patch", path: `/api/v1/fees/plans/${FAKE_ID}` },
+    { method: "patch", path: `/api/v1/fees/plan-requests/${FAKE_ID}` },
   ];
 
   it.each(FEES_ADMIN_ONLY_WRITE_ROUTES)(
@@ -243,7 +261,7 @@ describe("BURSAR negative sweep (e2e) — SPEC_V0.10.md §5", () => {
   // Bursar-reachable fees routes, confirmed positively here so the
   // "admin-only" list above reads as a deliberate complement to this one,
   // not an arbitrary subset.
-  const FEES_BURSAR_READABLE_ROUTES = ["/api/v1/fees/students", "/api/v1/fees/schedules", "/api/v1/fees/payment-details"];
+  const FEES_BURSAR_READABLE_ROUTES = ["/api/v1/fees/students", "/api/v1/fees/schedules", "/api/v1/fees/payment-details", "/api/v1/fees/plans"];
 
   it.each(FEES_BURSAR_READABLE_ROUTES)("fees module: GET %s is 200 for a BURSAR token", async (path) => {
     const response = await request(app.getHttpServer()).get(path).set(auth(bursarToken));
