@@ -3073,7 +3073,7 @@ no separate parent-only method, matching Homework's own precedent. **Response `2
 
 ---
 
-## Fees (v0.10 steps 1-4, SPEC_V0.10.md §3/§4/§5/§6)
+## Fees (v0.10 steps 1-5, SPEC_V0.10.md §3/§4/§5/§6)
 
 Module `fees` (plus six parent-facing routes under `me`). Step 1: schedules + the
 Bursar's own student lookup. Step 2: charge generation and the ledger (adjustments,
@@ -3081,9 +3081,10 @@ balance/FIFO read). Step 3a: payments, receipt numbering, and the reversal endpo
 (PAYMENT and ADJUSTMENT only). Step 3b: refunds, and the REFUND branch of the reversal
 endpoint. Step 3c: payment notices. Step 3d: school payment details (this school's own
 bank account(s) for parent transfers). Step 4: payment plans (installment schedules a
-school defines, a parent requests onto a child, staff approve/reject). Reports land in
-Step 5. See `PATCH /students/:id/residency` and `PATCH /schools/:id/has-boarding` above,
-both part of Step 1.
+school defines, a parent requests onto a child, staff approve/reject). Step 5: read-only
+reports (debtors, overview, collections), in a separate `FeesReportsService`. See
+`PATCH /students/:id/residency` and `PATCH /schools/:id/has-boarding` above, both part of
+Step 1.
 
 ### `GET /fees/students?search=&page=&pageSize=`
 
@@ -3696,6 +3697,72 @@ school is visible to every parent in it, same shape as `GET /me/payment-details`
 item `{ id, name, parts: PaymentPlanPartRecord[] }` — deliberately omits `isDefault` and
 the timestamps (staff-only fields, same "parent view is trimmed" precedent as
 `SchoolPaymentDetailParentRecord`).
+
+### `GET /fees/reports/debtors?termId=&classArmId=&page=&pageSize=` (v0.10 step 5, SPEC_V0.10.md §5/§6/§7)
+
+`PROPRIETOR`, `SCHOOL_ADMIN`, or `BURSAR` (same tier as `GET /fees/students`). Both query
+params optional. `termId` defaults to the school's current term (`Term.isCurrent`); `404`
+("No current term is set for this school. Provide termId explicitly.") if there isn't one
+and none was given. `termId`/`classArmId` from another school both `404`
+("Term not found." / "Class arm not found.").
+
+Every student's balance is computed by running the SAME FIFO math `GET
+/fees/students/:id/ledger` uses (`ledger-math.ts`'s `computeFifoTermBreakdown`) across the
+student's **entire** ledger history — never a query filtered to just the requested term —
+then reading off the one requested term's figures. A debtors-report row and that student's
+own ledger page always agree by construction, not by a separate cross-check.
+
+**Response `200`**: `{ items: DebtorRecord[], total, page, pageSize }`. Only students with
+`outstandingKobo > 0` for the requested term appear — `total` is the debtor count, not the
+school's total student count. Sorted `outstandingKobo desc`, then `lastName`, `firstName`,
+`id` (deterministic tiebreak). Pagination happens **after** sorting/filtering, not in SQL —
+the FIFO computation itself can't be expressed as a `LIMIT`/`OFFSET` query.
+
+`DebtorRecord`: `{ id, firstName, lastName, admissionNumber, classArmLabel, status,
+outstandingKobo }`. `status` is a student's full lifecycle status (`ACTIVE`, `SUSPENDED`,
+`GRADUATED`, `TRANSFERRED`, `WITHDRAWN`) — unlike `GET /fees/students`, this report does
+**not** filter by status or `deletedAt`: a withdrawn or soft-deleted student can still owe
+money (same precedent as `GET /fees/students/:id/ledger`'s own student lookup).
+
+### `GET /fees/overview?termId=` (v0.10 step 5)
+
+`PROPRIETOR`, `SCHOOL_ADMIN`, or `BURSAR`. `termId` optional, same current-term default and
+`404` rules as the debtors report above. **Response `200`**: `{ termId, chargedKobo,
+collectedKobo, outstandingKobo, percentageCollected }`.
+
+`chargedKobo` is the **net-of-adjustments effective charge** for the term, summed across
+every student (not the raw gross charge) — specifically so `chargedKobo ===
+collectedKobo + outstandingKobo` holds exactly, always. `outstandingKobo` is the sum of
+every student's FIFO outstanding for the term (each already `>= 0` by construction, credits
+excluded); this always equals the sum of every row the debtors report would return for the
+same `termId` with no `classArmId` filter and no pagination. `percentageCollected` is `null`
+(never `0` or `NaN`) when `chargedKobo` is `0` — "nothing was ever charged this term" is a
+different fact from "charged but fully paid," and the two must never collide on the same
+value.
+
+### `GET /fees/reports/collections?termId=` or `?from=&to=` (v0.10 step 5)
+
+`PROPRIETOR`, `SCHOOL_ADMIN`, or `BURSAR`. Exactly one of `termId` OR a `from`+`to` pair —
+`400` ("Provide both from and to, or neither.") if exactly one of `from`/`to` is given;
+`400` ("Provide exactly one of termId or a from/to date range.") if both modes or neither
+is given. No current-term default here (unlike debtors/overview above) — a missing filter
+is always a `400`, never silently defaulted. `termId` from another school is `404`.
+
+`from`/`to` are date-only (`YYYY-MM-DD`, same format as `entryDate` elsewhere in this
+module), inclusive bounds, `from` must not be after `to`, and the range cannot exceed 366
+days (`400` otherwise). In term mode, the effective range is the term's own
+`startsOn`/`endsOn`.
+
+The business date filtered on is `ledger_entries.entry_date` — already school-local
+(Africa/Lagos, `@db.Date`, no time component) by construction, never `created_at` (UTC).
+Full rule set documented in `docs/DECISIONS.md` (2026-12-21).
+
+**Response `200`**: `{ from, to, termId, collectedKobo, refundKobo, netKobo }`. `termId` is
+`null` when the date-range mode was used. `collectedKobo` is payments minus reversals-of-
+payments, each counted on the **reversal's own** `entry_date` (a reversal posted today
+reduces today's figure, not the original payment's day). `refundKobo` is a separate,
+subtracted-out line (net of reversals-of-refunds the same way) — never merged into
+`collectedKobo`. `netKobo = collectedKobo - refundKobo`.
 
 ---
 

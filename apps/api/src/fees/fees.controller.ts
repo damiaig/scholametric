@@ -7,6 +7,10 @@ import { CurrentUser } from "../common/decorators/current-user.decorator";
 import type { AuthenticatedUser } from "../common/types/authenticated-user";
 import { PaginationQueryDto } from "../common/pagination/pagination-query.dto";
 import { FeesService } from "./fees.service";
+import { FeesReportsService } from "./fees-reports.service";
+import { DebtorsReportQueryDto } from "./dto/debtors-report-query.dto";
+import { OverviewQueryDto } from "./dto/overview-query.dto";
+import { CollectionsReportQueryDto } from "./dto/collections-report-query.dto";
 import { CreateFeeScheduleDto } from "./dto/create-fee-schedule.dto";
 import { UpdateFeeScheduleDto } from "./dto/update-fee-schedule.dto";
 import { ListFeeSchedulesQueryDto } from "./dto/list-fee-schedules-query.dto";
@@ -34,7 +38,10 @@ import { DecidePlanRequestDto } from "./dto/decide-plan-request.dto";
 // TEACHER/PARENT/STUDENT path anywhere in this controller.
 @Controller("fees")
 export class FeesController {
-  constructor(private readonly feesService: FeesService) {}
+  constructor(
+    private readonly feesService: FeesService,
+    private readonly feesReportsService: FeesReportsService,
+  ) {}
 
   @Roles(UserRole.PROPRIETOR, UserRole.SCHOOL_ADMIN, UserRole.BURSAR)
   @Get("students")
@@ -288,5 +295,26 @@ export class FeesController {
   @Patch("plan-requests/:id")
   decidePlanRequest(@Param("id", ParseUUIDPipe) id: string, @Body() dto: DecidePlanRequestDto, @CurrentUser() user: AuthenticatedUser) {
     return this.feesService.decidePlanRequest(id, dto, user);
+  }
+
+  // v0.10 step 5 (SPEC_V0.10.md §5's table: "see overall fee status,
+  // reports" — Bursar/Admin/Proprietor, same tier as GET /fees/students).
+  // All three below are read-only: no @Audit, no state change possible.
+  @Roles(UserRole.PROPRIETOR, UserRole.SCHOOL_ADMIN, UserRole.BURSAR)
+  @Get("reports/debtors")
+  debtorsReport(@Query() query: DebtorsReportQueryDto) {
+    return this.feesReportsService.debtors(query);
+  }
+
+  @Roles(UserRole.PROPRIETOR, UserRole.SCHOOL_ADMIN, UserRole.BURSAR)
+  @Get("reports/collections")
+  collectionsReport(@Query() query: CollectionsReportQueryDto) {
+    return this.feesReportsService.collections(query);
+  }
+
+  @Roles(UserRole.PROPRIETOR, UserRole.SCHOOL_ADMIN, UserRole.BURSAR)
+  @Get("overview")
+  overview(@Query() query: OverviewQueryDto) {
+    return this.feesReportsService.overview(query);
   }
 }

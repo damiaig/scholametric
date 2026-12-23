@@ -10473,3 +10473,71 @@ dropped afterward.
 item 4's two retry tests were each run 3x mutated (failing) / 4x restored (passing) against
 the ACTUAL code, per `CLAUDE.md` §7 item 8 — not merely asserted. Item 4 in particular
 caught a test that had been a false positive since fix round 1 (see point 4 above).
+
+## 2026-12-21 — v0.10 step 5: read-only reports, the collections business-date rule, overview's percentage-null rule
+
+New `FeesReportsService` (not folded into `FeesService` — approved: `getLedger`'s own
+per-student aggregate query is not shared with this module's school-wide one, since forcing
+a shared helper across a per-student query and a school-wide one would cost more clarity
+than it would save). Three routes, all Bursar/Admin/Proprietor, all read-only (no `@Audit`):
+`GET /fees/reports/debtors`, `GET /fees/overview`, `GET /fees/reports/collections`.
+
+1. **Debtors/overview run FIFO across a student's ENTIRE ledger history, never a query
+   filtered to the requested term.** The single school-wide raw aggregate
+   (`computePerStudentTermFigures`) groups by `(student_id, effective_term_id, type,
+   reversed_type)` with no `term_id` filter in its `WHERE` clause — filtering there would
+   silently break cross-term arrears attribution (a payment FIFO-applies to the OLDEST
+   outstanding term first, which requires seeing every term, not just the one asked for).
+   The school's full ordered term list (`startsOn asc`) is passed into
+   `computeFifoTermBreakdown` for every student; a term with no matching rows for a given
+   student resolves harmlessly to zero. Only AFTER that computation does the code narrow
+   down to the one requested term's row.
+
+2. **`FeesOverview.chargedKobo` is the NET-of-adjustments effective charge, not the raw
+   gross charge** (`max(chargedKobo - adjustedKobo, 0)`, summed per student) — chosen
+   specifically so `chargedKobo === collectedKobo + outstandingKobo` holds exactly, with no
+   separate adjustments term to reconcile. `percentageCollected` is `null` (never `0` or
+   `NaN`) when `chargedKobo` is `0` — "nothing charged" and "charged but fully paid" must
+   never collide on the same value. Tested: `overview.outstandingKobo` equals the sum of
+   every row `GET /fees/reports/debtors` would return for the same term with no
+   `classArmId` filter and no pagination.
+
+3. **Collections' business date is `ledger_entries.entry_date`, never `created_at`.** That
+   column is already school-local (Africa/Lagos) and date-only (`@db.Date`, confirmed via
+   `schema.prisma`) by construction — SPEC_V0.10.md §3's "every date is school-local" rule —
+   so no timezone conversion happens in the query at all, just a direct `BETWEEN` filter.
+   Bounds are inclusive on both ends. A reversal reduces the collected figure on the
+   REVERSAL's OWN `entry_date`, not the original payment's date — this falls out for free
+   from filtering each row by its own date rather than grouping by the original entry's
+   date. Refunds are a separate, subtracted-out line (`refundKobo`), never netted into
+   `collectedKobo` — `netKobo = collectedKobo - refundKobo` is the only place the two merge.
+   "Term mode" (`?termId`) resolves to the term's own `startsOn`/`endsOn` as the effective
+   range; there is no current-term default for collections (unlike debtors/overview) — a
+   missing filter is always a `400`, never silently defaulted, since there's no safe
+   default direction for a report whose whole point is picking a window.
+
+4. **Collections' `from`/`to` XOR is enforced in the SERVICE layer, not via a
+   `class-validator` cross-field decorator.** `GenerateChargesDto`'s existing
+   `ExactlyOneOfClassArmOrStudentConstraint` pattern only works because the field it's
+   attached to (`termId`) is unconditionally required; `@IsOptional()` skips every decorator
+   on ITS OWN property when that property is absent, so attaching the same kind of
+   validator to `termId`/`from`/`to` here — all three individually optional — would silently
+   not fire on the all-omitted case. Same precedent as `createPlan`'s manual
+   `isDefault`+`isActive` guard: a plain service-level `if`/`BadRequestException`. Neither
+   `from` without `to` nor the reverse is valid; neither both `termId` and a range, nor
+   neither, is valid. `from > to`, a non-calendar date (e.g. `2026-02-30` — confirmed
+   `@IsDateString({ strict: true })` already rejects this via `validator.js`'s `isISO8601`),
+   or a range over 366 days are each a `400`.
+
+5. **Debtors/overview's current-term default and 404s**: `termId` defaults to
+   `Term.isCurrent` when omitted; `404` ("No current term is set for this school. Provide
+   termId explicitly.") if there isn't one and none was given. A `termId` or `classArmId`
+   from another school is `404`, never a silent empty result. Debtors include students of
+   ANY `status` (including `WITHDRAWN`/soft-deleted) — same precedent as `GET
+   /fees/students/:id/ledger`'s own student lookup, which never filters on `status` or
+   `deletedAt` either, since a withdrawn student can still owe money.
+
+6. **No plan status (`PlanStatus`) in these reports** — deferred to `docs/BACKLOG.md`. A
+   debtor's `PlanStatus` (`NO_PLAN`/`ON_TRACK`/`DUE`/`OVERDUE`) would need its own per-
+   student computation against whichever plan they selected, which is a different
+   calculation from the FIFO balance these reports already do; out of scope for Step 5.
