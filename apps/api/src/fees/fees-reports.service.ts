@@ -6,6 +6,7 @@ import { TenantContext } from "../common/tenant/tenant-context";
 import { forSchool } from "../common/tenant/for-school";
 import { paginate, type Paginated } from "../common/pagination/paginate";
 import { computeFifoTermBreakdown, type LedgerAggregateRow } from "./ledger-math";
+import { computePercentageCollected } from "./reports-math";
 import { DebtorsReportQueryDto } from "./dto/debtors-report-query.dto";
 import { OverviewQueryDto } from "./dto/overview-query.dto";
 import { CollectionsReportQueryDto } from "./dto/collections-report-query.dto";
@@ -46,12 +47,23 @@ export class FeesReportsService {
 
     const figures = await this.computePerStudentTermFigures(schoolId, term.id);
 
+    // Fix round 1, item 7 — compute WHICH students actually owe money
+    // first, then fetch only those student rows (id: { in: debtorIds }),
+    // instead of fetching the whole roster and discarding non-debtors
+    // after the fact. Query COUNT is unaffected (still one base query +
+    // one batched relation query for `enrollments`, same as before) —
+    // only the number of ROWS scanned/returned shrinks.
+    const debtorIds = [...figures.entries()].filter(([, row]) => row.outstandingKobo > 0n).map(([studentId]) => studentId);
+    if (debtorIds.length === 0) {
+      return paginate([], 0, query.page, query.pageSize);
+    }
+
     const roster = await this.prisma.student.findMany({
       where: forSchool(
         schoolId,
         query.classArmId
-          ? { enrollments: { some: { session: { isCurrent: true }, classArmId: query.classArmId } } }
-          : {},
+          ? { id: { in: debtorIds }, enrollments: { some: { session: { isCurrent: true }, classArmId: query.classArmId } } }
+          : { id: { in: debtorIds } },
       ),
       include: {
         enrollments: { where: { session: { isCurrent: true } }, include: { classArm: { include: { classLevel: true } } }, take: 1 },
@@ -60,8 +72,13 @@ export class FeesReportsService {
 
     const debtors: DebtorRecord[] = roster
       .map((student) => {
+        // Every row here is already a debtor by construction (the query
+        // above only ever fetches ids from debtorIds) — the figures map
+        // lookup below cannot be undefined, but is still read via the
+        // row rather than re-trusted blindly, in case a future school-
+        // scope mismatch ever surfaces a student with no matching figure.
         const row = figures.get(student.id);
-        if (!row || row.outstandingKobo <= 0n) {
+        if (!row) {
           return null;
         }
         const enrollment = student.enrollments[0] ?? null;
@@ -105,7 +122,7 @@ export class FeesReportsService {
       chargedKobo: Number(chargedKobo),
       collectedKobo: Number(collectedKobo),
       outstandingKobo: Number(outstandingKobo),
-      percentageCollected: chargedKobo === 0n ? null : (Number(collectedKobo) / Number(chargedKobo)) * 100,
+      percentageCollected: computePercentageCollected(Number(collectedKobo), Number(chargedKobo)),
     };
   }
 

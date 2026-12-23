@@ -3709,8 +3709,15 @@ and none was given. `termId`/`classArmId` from another school both `404`
 Every student's balance is computed by running the SAME FIFO math `GET
 /fees/students/:id/ledger` uses (`ledger-math.ts`'s `computeFifoTermBreakdown`) across the
 student's **entire** ledger history — never a query filtered to just the requested term —
-then reading off the one requested term's figures. A debtors-report row and that student's
-own ledger page always agree by construction, not by a separate cross-check.
+then reading off the one requested term's figures. A dedicated e2e cross-check test
+(`fees-reports.e2e-spec.ts`) exercises every ledger entry type at once (charge, adjustment,
+payment, reversal, refund) and proves a debtors-report row, that student's own ledger page,
+and the overview delta all agree — this is verified by that test, not guaranteed by
+construction alone.
+
+`classArmId`, when given, filters to students with a **current-session** enrollment in that
+class arm (same precedent as `GET /students?...&classArmId=`) — a student enrolled there in
+a past session but not the current one is excluded.
 
 **Response `200`**: `{ items: DebtorRecord[], total, page, pageSize }`. Only students with
 `outstandingKobo > 0` for the requested term appear — `total` is the debtor count, not the

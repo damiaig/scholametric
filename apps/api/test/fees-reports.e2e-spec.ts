@@ -59,6 +59,7 @@ describe("Fees reports (e2e) — SPEC_V0.10.md §5/§6/§7, v0.10 step 5", () =>
   let hillcrestClassArmId: string;
 
   let sunriseAdminToken: string;
+  let sunriseProprietorToken: string;
   let sunriseBursarToken: string;
   let sunriseTeacherToken: string;
   let sunriseParentToken: string;
@@ -90,7 +91,10 @@ describe("Fees reports (e2e) — SPEC_V0.10.md §5/§6/§7, v0.10 step 5", () =>
     return totalQueries - before;
   }
 
-  async function createScratchStudent(classArmId: string, overrides: Partial<{ lastName: string }> = {}): Promise<string> {
+  async function createScratchStudent(
+    classArmId: string,
+    overrides: Partial<{ lastName: string; status: "ACTIVE" | "WITHDRAWN"; deletedAt: Date | null }> = {},
+  ): Promise<string> {
     admissionCounter += 1;
     const student = await prisma.student.create({
       data: {
@@ -103,6 +107,8 @@ describe("Fees reports (e2e) — SPEC_V0.10.md §5/§6/§7, v0.10 step 5", () =>
         guardianName: "Report Household",
         guardianPhone: `+234805${admissionCounter}`.slice(0, 14),
         residency: "DAY",
+        status: overrides.status ?? "ACTIVE",
+        deletedAt: overrides.deletedAt ?? null,
       },
     });
     createdStudentIds.push(student.id);
@@ -150,6 +156,13 @@ describe("Fees reports (e2e) — SPEC_V0.10.md §5/§6/§7, v0.10 step 5", () =>
       });
   }
 
+  async function adjustmentViaApi(studentId: string, termId: string, amountKobo: number, entryDate?: string) {
+    return request(app.getHttpServer())
+      .post(`/api/v1/fees/students/${studentId}/adjustments`)
+      .set(auth(sunriseAdminToken))
+      .send({ termId, amountKobo, reason: "E2E reports test adjustment", ...(entryDate ? { entryDate } : {}) });
+  }
+
   async function reverseViaApi(entryId: string) {
     return request(app.getHttpServer())
       .post(`/api/v1/fees/entries/${entryId}/reversal`)
@@ -165,6 +178,7 @@ describe("Fees reports (e2e) — SPEC_V0.10.md §5/§6/§7, v0.10 step 5", () =>
     });
 
     sunriseAdminToken = await loginAs(app, "admin@sunrise.test", "sunrise");
+    sunriseProprietorToken = await loginAs(app, "proprietor@sunrise.test", "sunrise");
     sunriseBursarToken = await loginAs(app, "bursar@sunrise.test", "sunrise");
     sunriseTeacherToken = await loginAs(app, "teacher@sunrise.test", "sunrise");
     hillcrestAdminToken = await loginAs(app, "admin@hillcrest.test", "hillcrest");
@@ -271,8 +285,8 @@ describe("Fees reports (e2e) — SPEC_V0.10.md §5/§6/§7, v0.10 step 5", () =>
       }
     });
 
-    it.each(ROUTES)("GET %s is 200 for Admin and Bursar", async (path) => {
-      for (const token of [sunriseAdminToken, sunriseBursarToken]) {
+    it.each(ROUTES)("GET %s is 200 for Admin, Proprietor, and Bursar", async (path) => {
+      for (const token of [sunriseAdminToken, sunriseProprietorToken, sunriseBursarToken]) {
         const response = await request(app.getHttpServer()).get(path).set(auth(token));
         expect(response.status).toBe(200);
       }
@@ -360,6 +374,53 @@ describe("Fees reports (e2e) — SPEC_V0.10.md §5/§6/§7, v0.10 step 5", () =>
         expect(after.status).toBe(200);
         expect(after.body.chargedKobo).toBe(before.body.chargedKobo);
         expect(after.body.outstandingKobo).toBe(before.body.outstandingKobo);
+      } finally {
+        await deleteLedgerEntriesForStudents(prisma, [hillcrestStudent.id]);
+        await prisma.student.delete({ where: { id: hillcrestStudent.id } });
+      }
+    });
+
+    // Fix round 1, item 1 — collections has no classArmId/student scope
+    // at all to fall back on; this is the direct defense-in-depth proof
+    // for its own schoolId filter, same spirit as the overview test just
+    // above. Also the mutation-check (collections tenant filter removed)
+    // target.
+    it("a Hillcrest payment dated today does not move Sunrise's today-window collections", async () => {
+      const today = schoolToday();
+      const before = await request(app.getHttpServer()).get(`/api/v1/fees/reports/collections?from=${today}&to=${today}`).set(auth(sunriseAdminToken));
+      expect(before.status).toBe(200);
+
+      const hillcrestStudent = await prisma.student.create({
+        data: {
+          schoolId: hillcrestId,
+          admissionNumber: `E2E-RPT-CROSS-COLL/${admissionCounter + 1}`,
+          firstName: "Cross",
+          lastName: "Collections",
+          gender: Gender.MALE,
+          dateOfBirth: new Date(Date.UTC(2014, 0, 1)),
+          guardianName: "Cross Household",
+          guardianPhone: "+2348059992222",
+          residency: "DAY",
+        },
+      });
+      try {
+        const hillcrestAdminUserId = (await prisma.user.findFirstOrThrow({ where: { schoolId: hillcrestId, email: "admin@hillcrest.test" } })).id;
+        await prisma.ledgerEntry.create({
+          data: {
+            schoolId: hillcrestId,
+            studentId: hillcrestStudent.id,
+            type: "PAYMENT",
+            amountKobo: 777_777_00,
+            method: "CASH",
+            receiptNumber: 900_000_00 + admissionCounter,
+            entryDate: new Date(`${today}T00:00:00Z`),
+            recordedByUserId: hillcrestAdminUserId,
+          },
+        });
+
+        const after = await request(app.getHttpServer()).get(`/api/v1/fees/reports/collections?from=${today}&to=${today}`).set(auth(sunriseAdminToken));
+        expect(after.status).toBe(200);
+        expect(after.body.collectedKobo).toBe(before.body.collectedKobo);
       } finally {
         await deleteLedgerEntriesForStudents(prisma, [hillcrestStudent.id]);
         await prisma.student.delete({ where: { id: hillcrestStudent.id } });
@@ -453,27 +514,136 @@ describe("Fees reports (e2e) — SPEC_V0.10.md §5/§6/§7, v0.10 step 5", () =>
       expect(row.outstandingKobo).toBe(ledgerTerm.outstandingKobo);
       expect(row.outstandingKobo).toBe(52_000_00);
     });
+
+    // Fix round 1, item 3 — every entry type the ledger has, in one
+    // sequence, cross-checked across all three read surfaces. Note on
+    // why outstanding ends up 0 here rather than positive: ledger-math's
+    // FIFO pool is monotonic — once ANY term's effective charge is fully
+    // covered and money is left over, that leftover becomes creditKobo
+    // (refundable); if instead a term were left with outstanding > 0,
+    // the pool would already be exhausted and there could be no leftover
+    // to refund from. A single-term scenario genuinely cannot exhibit
+    // "outstanding > 0" and "something to refund" at once — so this test
+    // proves cross-surface agreement at outstanding === 0 (the student is
+    // correctly ABSENT from the debtors list), not the already-covered
+    // "appears in the list" case (see the tests above).
+    it("cross-check with every entry type at once (charge, adjustment, payment, reversal, refund): debtors, ledger, and the overview delta all agree", async () => {
+      // Snapshot BEFORE any of this test's entries exist — the delta
+      // below must capture everything this test adds, not just the part
+      // after some arbitrary later point.
+      const overviewBefore = await request(app.getHttpServer()).get(`/api/v1/fees/overview?termId=${termFirstId}`).set(auth(sunriseAdminToken));
+
+      const studentId = await createScratchStudent(armMainId, { lastName: "AllTypes" });
+      await createCharge(studentId, termFirstId, 100_000_00, schoolToday());
+      const adjRes = await adjustmentViaApi(studentId, termFirstId, 20_000_00, schoolToday());
+      expect(adjRes.status).toBe(201);
+
+      const paymentARes = await payViaApi(studentId, 60_000_00, schoolToday()); // reversed below
+      expect(paymentARes.status).toBe(201);
+      const paymentBRes = await payViaApi(studentId, 90_000_00, schoolToday()); // kept
+      expect(paymentBRes.status).toBe(201);
+      const reversalRes = await reverseViaApi(paymentARes.body.id);
+      expect(reversalRes.status).toBe(201);
+      // Net paid so far: 90,000 (A cancelled by its own reversal). Effective
+      // charge: 100,000 - 20,000 = 80,000. Pool after applying: 10,000
+      // leftover credit — enough room for a small refund.
+      const refundRes = await refundViaApi(studentId, 4_000_00, schoolToday());
+      expect(refundRes.status).toBe(201);
+
+      // debtors: outstanding is exactly 0 (80,000 effective charge fully
+      // covered by the 90,000 net payment even after the 4,000 refund
+      // eats into the leftover credit) — so this student is ABSENT.
+      const debtorsRes = await request(app.getHttpServer())
+        .get(`/api/v1/fees/reports/debtors?termId=${termFirstId}&classArmId=${armMainId}&pageSize=100`)
+        .set(auth(sunriseAdminToken));
+      expect(debtorsRes.body.items.find((d: { id: string }) => d.id === studentId)).toBeUndefined();
+
+      // ledger: raw chargedKobo/adjustedKobo, net = 80,000, outstanding 0.
+      const ledgerRes = await request(app.getHttpServer()).get(`/api/v1/fees/students/${studentId}/ledger`).set(auth(sunriseAdminToken));
+      const ledgerTerm = ledgerRes.body.balance.perTerm.find((t: { termId: string }) => t.termId === termFirstId);
+      expect(ledgerTerm.chargedKobo).toBe(100_000_00);
+      expect(ledgerTerm.adjustedKobo).toBe(20_000_00);
+      expect(ledgerTerm.outstandingKobo).toBe(0);
+      const ledgerNetCharged = ledgerTerm.chargedKobo - ledgerTerm.adjustedKobo;
+      expect(ledgerNetCharged).toBe(80_000_00);
+
+      // overview delta: chargedKobo(net) +80,000, outstandingKobo +0,
+      // collectedKobo +80,000 — all three surfaces agree, and the refund
+      // (which only ever touches leftover credit, never a term's
+      // outstanding) moves none of them.
+      const overviewAfter = await request(app.getHttpServer()).get(`/api/v1/fees/overview?termId=${termFirstId}`).set(auth(sunriseAdminToken));
+      expect(overviewAfter.body.chargedKobo - overviewBefore.body.chargedKobo).toBe(80_000_00);
+      expect(overviewAfter.body.outstandingKobo - overviewBefore.body.outstandingKobo).toBe(0);
+      expect(overviewAfter.body.collectedKobo - overviewBefore.body.collectedKobo).toBe(80_000_00);
+      expect(overviewAfter.body.chargedKobo - overviewBefore.body.chargedKobo).toBe(ledgerNetCharged);
+    });
+
+    // Fix round 1, item 6 — forSchool() is a plain `{...where, schoolId}`
+    // merge with no implicit deletedAt/status filtering anywhere in the
+    // codebase (no Prisma $use/$extends middleware exists), so a WITHDRAWN
+    // or soft-deleted student who still owes money is expected to appear
+    // here exactly like an ACTIVE one. This test is expected to PASS as
+    // written, confirming code and docs already agree; if it fails because
+    // forSchool (or some other layer) is filtering deletedAt after all,
+    // that is a real discrepancy to report back before changing anything.
+    it("a WITHDRAWN student and a soft-deleted student who owe money both appear in debtors, and the overview identity still holds", async () => {
+      const withdrawnId = await createScratchStudent(armMainId, { lastName: "Withdrawn-Owes", status: "WITHDRAWN" });
+      await createCharge(withdrawnId, termFirstId, 33_000_00, schoolToday());
+
+      const softDeletedId = await createScratchStudent(armMainId, { lastName: "SoftDeleted-Owes", deletedAt: new Date() });
+      await createCharge(softDeletedId, termFirstId, 44_000_00, schoolToday());
+
+      const debtorsRes = await request(app.getHttpServer())
+        .get(`/api/v1/fees/reports/debtors?termId=${termFirstId}&classArmId=${armMainId}&pageSize=100`)
+        .set(auth(sunriseAdminToken));
+      expect(debtorsRes.status).toBe(200);
+
+      const withdrawnRow = debtorsRes.body.items.find((d: { id: string }) => d.id === withdrawnId);
+      expect(withdrawnRow).toBeDefined();
+      expect(withdrawnRow.outstandingKobo).toBe(33_000_00);
+      expect(withdrawnRow.status).toBe("WITHDRAWN");
+
+      const softDeletedRow = debtorsRes.body.items.find((d: { id: string }) => d.id === softDeletedId);
+      expect(softDeletedRow).toBeDefined();
+      expect(softDeletedRow.outstandingKobo).toBe(44_000_00);
+
+      // overview has no classArmId scope, but it shares the same
+      // school-wide aggregate as debtors — the identity test elsewhere in
+      // this file already proves the two sum to the same total; here we
+      // only need chargedKobo === collectedKobo + outstandingKobo to still
+      // hold with these two students' unpaid charges mixed in.
+      const overviewRes = await request(app.getHttpServer()).get(`/api/v1/fees/overview?termId=${termFirstId}`).set(auth(sunriseAdminToken));
+      expect(overviewRes.body.chargedKobo).toBe(overviewRes.body.collectedKobo + overviewRes.body.outstandingKobo);
+    });
   });
 
   // ---------------------------------------------------------------------
   describe("overview", () => {
-    it("percentageCollected is null (not 0) when chargedKobo is 0 for an empty scratch arm", async () => {
-      const emptyArm = await prisma.classArm.create({
-        data: { schoolId: sunriseId, classLevelId: (await prisma.classLevel.findFirstOrThrow({ where: { schoolId: sunriseId, name: "JSS 1" } })).id, name: `E2E-RPT-Overview-Empty-${Date.now()}` },
-      });
-      createdClassArmIds.push(emptyArm.id);
-      // overview has no classArmId filter — instead, assert the IDENTITY
-      // below is what actually proves correctness; this test only proves
-      // the null-vs-zero distinction exists at all, using a fresh scratch
-      // TERM-independent student with NO charge anywhere, so its own
-      // (absent) contribution can't flip a nonzero charged total to zero
-      // by itself. The meaningful, whole-school-safe assertion is the
-      // identity test below.
-      const response = await request(app.getHttpServer()).get(`/api/v1/fees/overview?termId=${termFirstId}`).set(auth(sunriseAdminToken));
-      expect(response.body.percentageCollected === null || typeof response.body.percentageCollected === "number").toBe(true);
-      if (response.body.chargedKobo === 0) {
-        expect(response.body.percentageCollected).toBeNull();
-      }
+    // Fix round 1, item 4 — the null-vs-zero rounding rule itself is now
+    // unit-tested directly against the pure function in reports-math.spec.ts
+    // (0 charged, 1/3, 100%, >100%), so the weak conditional e2e version
+    // of this test (which could only assert the null branch when some
+    // OTHER test's leftover state happened to leave chargedKobo at 0) has
+    // been removed along with its now-unused empty scratch arm.
+
+    // Fix round 1, item 5 — a direct, deterministic delta on the three
+    // headline figures, isolated from whatever other fixtures in this
+    // file have already touched the term's totals.
+    it("delta: charging a scratch student 100,000 then paying 40,000 moves charged/collected/outstanding by exactly that much", async () => {
+      const before = await request(app.getHttpServer()).get(`/api/v1/fees/overview?termId=${termFirstId}`).set(auth(sunriseAdminToken));
+      expect(before.status).toBe(200);
+
+      const studentId = await createScratchStudent(armMainId, { lastName: "OverviewDelta" });
+      await createCharge(studentId, termFirstId, 100_000_00, schoolToday());
+      const payRes = await payViaApi(studentId, 40_000_00, schoolToday());
+      expect(payRes.status).toBe(201);
+
+      const after = await request(app.getHttpServer()).get(`/api/v1/fees/overview?termId=${termFirstId}`).set(auth(sunriseAdminToken));
+      expect(after.status).toBe(200);
+
+      expect(after.body.chargedKobo - before.body.chargedKobo).toBe(100_000_00);
+      expect(after.body.collectedKobo - before.body.collectedKobo).toBe(40_000_00);
+      expect(after.body.outstandingKobo - before.body.outstandingKobo).toBe(60_000_00);
     });
 
     it("identity: overview.outstandingKobo equals the sum of every debtors row for the same term (no classArmId filter on either side)", async () => {
@@ -633,6 +803,15 @@ describe("Fees reports (e2e) — SPEC_V0.10.md §5/§6/§7, v0.10 step 5", () =>
           .set(auth(sunriseAdminToken));
         expect(response.status).toBe(200);
       });
+      // Fix round 1, item 2 — a sanity floor: if the counting mechanism
+      // itself were ever broken (e.g. the listener never firing), both
+      // smallCount and bulkCount would read 0 and the equality assertion
+      // below would pass VACUOUSLY, proving nothing. This also doubles as
+      // the mutation-check (N+1 in debtors()) target: an N+1 bug makes
+      // bulkCount scale with student count while smallCount stays fixed,
+      // so the final equality assertion is what actually catches it — this
+      // line only guards against the counter itself going silent.
+      expect(smallCount).toBeGreaterThan(0);
 
       const BULK_SIZE = 300;
       const bulkStudents = await prisma.student.createMany({
@@ -685,13 +864,61 @@ describe("Fees reports (e2e) — SPEC_V0.10.md §5/§6/§7, v0.10 step 5", () =>
       expect(bulkCount).toBe(smallCount);
     }, 30_000);
 
+    // Fix round 1, item 8 nit — self-contained: this test used to rely on
+    // the PRIOR test (above) having already seeded armBulkId with 300
+    // students as a side effect. It now creates its own scratch class arm
+    // and its own bulk of debtors, so it can run alone (or in any order)
+    // and still prove the pagination contract.
     it("100+ debtors paginate correctly: deterministic sort, no overlap or gaps across pages", async () => {
+      const PAGINATE_SIZE = 120;
+      const jss1Level = await prisma.classLevel.findFirstOrThrow({ where: { schoolId: sunriseId, name: "JSS 1" } });
+      const armPaginate = await prisma.classArm.create({ data: { schoolId: sunriseId, classLevelId: jss1Level.id, name: `E2E-RPT-Paginate-${Date.now()}` } });
+      createdClassArmIds.push(armPaginate.id);
+
+      const students = await prisma.student.createMany({
+        data: Array.from({ length: PAGINATE_SIZE }, (_, i) => {
+          admissionCounter += 1;
+          return {
+            schoolId: sunriseId,
+            admissionNumber: `E2E-RPT-PAGINATE/${admissionCounter}`,
+            firstName: "Paginate",
+            lastName: `Scale${String(i).padStart(4, "0")}`,
+            gender: Gender.MALE as Gender,
+            dateOfBirth: new Date(Date.UTC(2014, 0, 1)),
+            guardianName: "Paginate Household",
+            guardianPhone: `+234807${admissionCounter}`.slice(0, 14),
+            residency: "DAY" as const,
+          };
+        }),
+      });
+      expect(students.count).toBe(PAGINATE_SIZE);
+
+      const studentIds = (await prisma.student.findMany({ where: { schoolId: sunriseId, admissionNumber: { startsWith: "E2E-RPT-PAGINATE/" } }, select: { id: true } })).map((s) => s.id);
+      createdStudentIds.push(...studentIds);
+
+      const session = await prisma.academicSession.findFirstOrThrow({ where: { schoolId: sunriseId, isCurrent: true } });
+      await prisma.studentEnrollment.createMany({
+        data: studentIds.map((studentId) => ({ schoolId: sunriseId, studentId, classArmId: armPaginate.id, sessionId: session.id })),
+      });
+      await prisma.ledgerEntry.createMany({
+        data: studentIds.map((studentId) => ({
+          schoolId: sunriseId,
+          studentId,
+          termId: termFirstId,
+          type: "CHARGE" as const,
+          amountKobo: 50_000_00,
+          scheduleItemId: sunriseScheduleItemId,
+          entryDate: new Date(`${schoolToday()}T00:00:00Z`),
+          recordedByUserId: sunriseAdminUserId,
+        })),
+      });
+
       const pageSize = 25;
       const seenIds = new Set<string>();
       let total = 0;
       for (let page = 1; ; page += 1) {
         const response = await request(app.getHttpServer())
-          .get(`/api/v1/fees/reports/debtors?termId=${termFirstId}&classArmId=${armBulkId}&page=${page}&pageSize=${pageSize}`)
+          .get(`/api/v1/fees/reports/debtors?termId=${termFirstId}&classArmId=${armPaginate.id}&page=${page}&pageSize=${pageSize}`)
           .set(auth(sunriseAdminToken));
         expect(response.status).toBe(200);
         total = response.body.total;
@@ -701,8 +928,8 @@ describe("Fees reports (e2e) — SPEC_V0.10.md §5/§6/§7, v0.10 step 5", () =>
         }
         if (page * pageSize >= total) break;
       }
-      expect(total).toBe(300);
-      expect(seenIds.size).toBe(300);
+      expect(total).toBe(PAGINATE_SIZE);
+      expect(seenIds.size).toBe(PAGINATE_SIZE);
     }, 30_000);
   });
 
