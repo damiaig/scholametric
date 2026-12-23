@@ -162,6 +162,11 @@ describe("BURSAR negative sweep (e2e) — SPEC_V0.10.md §5", () => {
     // deliberately absent from this list, so the generic sweep below
     // still 403s it for Bursar).
     "/api/v1/fees/plans",
+    // v0.10 step 5 — all three reports are Bursar-readable (same tier as
+    // the reads above): §5's "see overall fee status, reports" row.
+    "/api/v1/fees/reports/debtors",
+    "/api/v1/fees/reports/collections",
+    "/api/v1/fees/overview",
   ];
 
   function discoverGetPaths(app: INestApplication): string[] {
@@ -261,7 +266,20 @@ describe("BURSAR negative sweep (e2e) — SPEC_V0.10.md §5", () => {
   // Bursar-reachable fees routes, confirmed positively here so the
   // "admin-only" list above reads as a deliberate complement to this one,
   // not an arbitrary subset.
-  const FEES_BURSAR_READABLE_ROUTES = ["/api/v1/fees/students", "/api/v1/fees/schedules", "/api/v1/fees/payment-details", "/api/v1/fees/plans"];
+  const FEES_BURSAR_READABLE_ROUTES = [
+    "/api/v1/fees/students",
+    "/api/v1/fees/schedules",
+    "/api/v1/fees/payment-details",
+    "/api/v1/fees/plans",
+    // v0.10 step 5 — debtors/overview default to the school's current
+    // term (seeded for sunrise.test), so a bare GET 200s. Collections has
+    // no such default (neither-given is a deliberate 400, not a
+    // default — docs/DECISIONS.md 2026-12-21), so it needs an explicit,
+    // self-contained date range here instead of relying on seed data ids.
+    "/api/v1/fees/reports/debtors",
+    "/api/v1/fees/overview",
+    "/api/v1/fees/reports/collections?from=2026-01-01&to=2026-12-31",
+  ];
 
   it.each(FEES_BURSAR_READABLE_ROUTES)("fees module: GET %s is 200 for a BURSAR token", async (path) => {
     const response = await request(app.getHttpServer()).get(path).set(auth(bursarToken));

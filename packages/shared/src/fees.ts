@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { StudentResidency } from "./students";
+import type { StudentResidency, StudentStatus } from "./students";
 
 // v0.10 step 1 (SPEC_V0.10.md §3/§4) — the ceiling on one fee schedule
 // LINE ITEM, in kobo: ₦10,000,000. Chosen with a wide margin under the
@@ -627,3 +627,53 @@ export interface StudentPlanSelectionParentRecord {
 }
 
 export type PlanStatus = "NO_PLAN" | "ON_TRACK" | "DUE" | "OVERDUE";
+
+// v0.10 step 5 (SPEC_V0.10.md §5/§6/§7) — read-only reports, Bursar/Admin/
+// Proprietor only (same tier as GET /fees/students and /fees/schedules).
+// Every figure here is derived from the SAME oracle GET /fees/students/:id/
+// ledger uses (ledger-math.ts's computeFifoTermBreakdown, run across the
+// school's FULL term history per student, then narrowed to one requested
+// term) — there is no separate "reports" math. `status` is included
+// because a withdrawn/soft-deleted student can still owe money (same
+// precedent as GET /fees/students/:id/ledger, which never filters on it).
+export interface DebtorRecord {
+  id: string;
+  firstName: string;
+  lastName: string;
+  admissionNumber: string;
+  classArmLabel: string | null;
+  status: StudentStatus;
+  outstandingKobo: number;
+}
+
+// GET /fees/overview?termId — chargedKobo here is the NET-of-adjustments
+// effective charge for the term (chargedKobo - adjustedKobo, floored at 0
+// by ledger-math), NOT the raw gross charge, specifically so that
+// chargedKobo === collectedKobo + outstandingKobo holds exactly, always.
+// percentageCollected is null (never 0 or NaN) when chargedKobo is 0 —
+// "nothing was ever charged this term" is a different fact from "charged
+// but fully paid," and the two must not collide on the same value.
+export interface FeesOverview {
+  termId: string;
+  chargedKobo: number;
+  collectedKobo: number;
+  outstandingKobo: number;
+  percentageCollected: number | null;
+}
+
+// GET /fees/reports/collections?termId OR ?from&to (exactly one; see
+// DECISIONS.md 2026-12-21 for the full business-date rule). `from`/`to`
+// are always the resolved concrete range, even in term mode (the term's
+// own startsOn/endsOn) — `termId` is null when the date-range mode was
+// used instead. collectedKobo is net of reversals-of-payments, each
+// counted on the REVERSAL's own entry_date, never the original payment's
+// date. refundKobo is a separate, subtracted-out line (net of reversals-
+// of-refunds the same way), never merged into collectedKobo.
+export interface CollectionsSummary {
+  from: string;
+  to: string;
+  termId: string | null;
+  collectedKobo: number;
+  refundKobo: number;
+  netKobo: number;
+}

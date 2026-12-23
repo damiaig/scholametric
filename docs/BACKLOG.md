@@ -167,7 +167,9 @@
   (`computePlanStatus`/`resolveEffectivePlanId` in `plan-math.ts` are written and unit-tested, but
   nothing in `FeesService`/`MeController` calls them). Deferred per the step 4 plan's Q1: a
   composite `GET /me/children/:id/fees` (or staff equivalent) that surfaces `NO_PLAN`/`ON_TRACK`/
-  `DUE`/`OVERDUE` per child/term is the natural next step once a real UI needs it.
+  `DUE`/`OVERDUE` per child/term is the natural next step once a real UI needs it. Still true as
+  of step 5 (2026-12-21): `GET /fees/reports/debtors` also does not add a `planStatus` column —
+  same deferral, not revisited.
 
 - v0.10 step 4 (2026-12-21) — Bursar can read the plan list (`GET /fees/plans`) but not plan
   requests (`GET /fees/plan-requests` stays Admin/Proprietor-only, confirmed via the bursar
