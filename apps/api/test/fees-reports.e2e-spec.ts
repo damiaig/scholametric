@@ -578,6 +578,67 @@ describe("Fees reports (e2e) — SPEC_V0.10.md §5/§6/§7, v0.10 step 5", () =>
       expect(overviewAfter.body.chargedKobo - overviewBefore.body.chargedKobo).toBe(ledgerNetCharged);
     });
 
+    // Fix round 2 — the test above can't actually catch a reversal bug:
+    // payment B alone (90,000) already covers the 80,000 effective
+    // charge even if every reversal were silently ignored, so outstanding
+    // stays 0 either way. This scenario ends with outstanding > 0, so the
+    // number itself is sensitive to how reversals are handled: an
+    // ADJUSTMENT reversal attributed to the wrong (NULL) term instead of
+    // the adjustment's own term would give 50,000; a PAYMENT reversal not
+    // netted out at all would give 10,000. Only correctly handling both
+    // gives 70,000.
+    //
+    // Mutation-check target: NOT the aggregate's
+    // COALESCE(le.term_id, reversed.term_id) — reverseEntry (fees.service.ts)
+    // already copies termId from the reversed entry onto every REVERSAL
+    // row at creation, so le.term_id alone already equals what the
+    // COALESCE's fallback would supply; that fallback branch can never
+    // actually fire today (see docs/DECISIONS.md, 2026-12-23). The live
+    // surface this test DOES catch is `reversed.type AS reversed_type` in
+    // the same aggregate — blinding that (e.g. to a literal NULL) stops
+    // reversals from being classified as reversing an ADJUSTMENT vs a
+    // PAYMENT at all, which this test catches immediately (the student
+    // vanishes from the debtors list entirely, confirmed 3/3 failing).
+    it("cross-check with reversals of BOTH an adjustment and a payment (outstanding > 0): debtors, ledger, and the overview delta all agree", async () => {
+      const overviewBefore = await request(app.getHttpServer()).get(`/api/v1/fees/overview?termId=${termFirstId}`).set(auth(sunriseAdminToken));
+
+      const studentId = await createScratchStudent(armMainId, { lastName: "ReversalMix" });
+      await createCharge(studentId, termFirstId, 100_000_00, schoolToday());
+
+      const adjRes = await adjustmentViaApi(studentId, termFirstId, 20_000_00, schoolToday());
+      expect(adjRes.status).toBe(201);
+      const adjReversalRes = await reverseViaApi(adjRes.body.id);
+      expect(adjReversalRes.status).toBe(201);
+
+      const paymentARes = await payViaApi(studentId, 60_000_00, schoolToday()); // reversed below
+      expect(paymentARes.status).toBe(201);
+      const paymentAReversalRes = await reverseViaApi(paymentARes.body.id);
+      expect(paymentAReversalRes.status).toBe(201);
+
+      const paymentBRes = await payViaApi(studentId, 30_000_00, schoolToday()); // kept
+      expect(paymentBRes.status).toBe(201);
+
+      // Effective charge: 100,000 - 20,000 + 20,000 (adjustment reversed,
+      // correctly attributed back to this term) = 100,000. Net paid:
+      // 60,000 - 60,000 (payment A reversed) + 30,000 = 30,000.
+      // Outstanding: 100,000 - 30,000 = 70,000.
+      const debtorsRes = await request(app.getHttpServer())
+        .get(`/api/v1/fees/reports/debtors?termId=${termFirstId}&classArmId=${armMainId}&pageSize=100`)
+        .set(auth(sunriseAdminToken));
+      const debtorRow = debtorsRes.body.items.find((d: { id: string }) => d.id === studentId);
+      expect(debtorRow).toBeDefined(); // outstanding > 0 this time — must appear
+      expect(debtorRow.outstandingKobo).toBe(70_000_00);
+
+      const ledgerRes = await request(app.getHttpServer()).get(`/api/v1/fees/students/${studentId}/ledger`).set(auth(sunriseAdminToken));
+      const ledgerTerm = ledgerRes.body.balance.perTerm.find((t: { termId: string }) => t.termId === termFirstId);
+      expect(ledgerTerm.outstandingKobo).toBe(70_000_00);
+
+      const overviewAfter = await request(app.getHttpServer()).get(`/api/v1/fees/overview?termId=${termFirstId}`).set(auth(sunriseAdminToken));
+      expect(overviewAfter.body.chargedKobo - overviewBefore.body.chargedKobo).toBe(100_000_00);
+      expect(overviewAfter.body.collectedKobo - overviewBefore.body.collectedKobo).toBe(30_000_00);
+      expect(overviewAfter.body.outstandingKobo - overviewBefore.body.outstandingKobo).toBe(70_000_00);
+    });
+
     // Fix round 1, item 6 — forSchool() is a plain `{...where, schoolId}`
     // merge with no implicit deletedAt/status filtering anywhere in the
     // codebase (no Prisma $use/$extends middleware exists), so a WITHDRAWN

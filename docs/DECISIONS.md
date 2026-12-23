@@ -10541,3 +10541,21 @@ than it would save). Three routes, all Bursar/Admin/Proprietor, all read-only (n
    debtor's `PlanStatus` (`NO_PLAN`/`ON_TRACK`/`DUE`/`OVERDUE`) would need its own per-
    student computation against whichever plan they selected, which is a different
    calculation from the FIFO balance these reports already do; out of scope for Step 5.
+
+## 2026-12-23 — v0.10 step 5 fix round: a mutation target that turned out unreachable
+
+A planned mutation check for `computePerStudentTermFigures`'s
+`COALESCE(le.term_id, reversed.term_id)` (claiming an ADJUSTMENT reversal misattributed to
+the wrong term) never actually failed its test. Root cause: `reverseEntry`
+(`fees.service.ts`) already writes `termId: fresh.termId` onto every `REVERSAL` row at
+creation — an adjustment's reversal gets the adjustment's own `term_id`, a payment's
+reversal gets `null` (matching the payment). `le.term_id` on a `REVERSAL` row therefore
+already always equals what `reversed.term_id` would supply via the join; the `COALESCE`'s
+fallback branch is structurally unreachable through the current write path. It is kept as
+defensive code (protects a future write path that forgets to copy `term_id`), but makes no
+correctness claim and is not covered by a mutation check. The test that was meant to prove
+it (`fees-reports.e2e-spec.ts`'s "cross-check with reversals of BOTH an adjustment and a
+payment") is mutation-checked instead against blinding `reversed.type AS reversed_type` to
+a literal `NULL` in the same aggregate — a live surface: it stops the aggregate from
+classifying which type a reversal reverses, and the student vanishes from the debtors list
+entirely (confirmed 3/3 failing, 4/4 restored passing).
