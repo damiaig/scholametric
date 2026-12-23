@@ -10559,3 +10559,69 @@ payment") is mutation-checked instead against blinding `reversed.type AS reverse
 a literal `NULL` in the same aggregate — a live surface: it stops the aggregate from
 classifying which type a reversal reverses, and the student vanishes from the debtors list
 entirely (confirmed 3/3 failing, 4/4 restored passing).
+
+## 2026-12-23 — v0.10 step 6a: adjustment idempotency key, reversal 409 code, CORS exposedHeaders
+
+Four independent pieces, reviewed together:
+
+1. **`createAdjustment` gained an idempotency key**, exactly mirroring `createPayment`/
+   `createRefund`'s shape (required UUID, in-lock pre-check, the shared
+   `testHookAfterIdempotencyPrecheck` seam, a P2002 catch outside the transaction,
+   `resolveAdjustmentReplay` comparing type/studentId/termId/amountKobo/reason/entryDate).
+   Required a NEW migration (`20261223075357_v0_10_step6a_adjustment_idempotency`) widening
+   `ledger_entries_type_shape_chk`'s `idempotency_key` clause from `IN ('PAYMENT', 'REFUND')`
+   to include `'ADJUSTMENT'` — the existing partial unique index on `(school_id,
+   idempotency_key)` was already type-agnostic and needed no change. `prisma migrate dev
+   --create-only` proposed only the same known false positive CLAUDE.md §5 already documents
+   (`DROP INDEX` on the hand-added students trigram indexes); removed before applying, same
+   as every prior migration in this module.
+
+2. **Reversal's already-reversed 409 now carries `code: "ENTRY_ALREADY_REVERSED"`**
+   (`reverseEntry`, both the in-lock pre-check throw and the P2002-catch throw), via
+   `AllExceptionsFilter`'s existing `resolveExtra()` passthrough (same mechanism
+   `grades.service.ts`'s `publishedLockException` already uses) — no filter change needed.
+   The P2002-catch site inlines its own check rather than routing through the shared
+   `throwIfUniqueConstraint` (15+ other call sites, no `code` field), to avoid widening that
+   helper's contract for one caller. The OTHER reversal 409 ("a refund depends on this
+   entry") deliberately does not get this code — tested explicitly.
+
+3. **CORS gained `exposedHeaders: ["Idempotent-Replayed"]`** (`bootstrap.ts`) — without it, a
+   real cross-origin browser `fetch()` can receive the header but never read it via JS.
+   supertest doesn't enforce CORS visibility rules, so the only legitimate e2e proof is
+   asserting the server sends `Access-Control-Expose-Headers` containing the name when the
+   request carries a matching `Origin` — that directive is what actually controls real-browser
+   visibility.
+
+4. **The staff plan-request queue (`GET`/`PATCH /fees/plan-requests`) gained joined
+   student/term/plan names**, closing the `docs/BACKLOG.md` gap (previously pure FK soup).
+   Via Prisma's own nested `include` (`planRequestInclude`, `fees.service.ts`) — the SAME
+   established pattern `noticeStaffInclude`/`toStaffRecord` already use for payment notices,
+   not a raw SQL join. `StudentPlanSelectionRecord` (the staff-only type, used by both
+   endpoints) was widened directly rather than split into a new `*StaffRecord` variant,
+   since it already had no parent-facing use (`StudentPlanSelectionParentRecord` stays
+   separate and trimmed). A new query-count test
+   (`test/payment-plans.e2e-spec.ts`) proves 1 row and 20 rows cost the same number of SQL
+   queries.
+
+5. **Idempotency key reused with a DIFFERENT payload — one answer per money endpoint**,
+   already true for payment/refund/confirm-notice before this step, now true for adjustment
+   too: each endpoint's own `resolve*Replay` function re-compares every field relevant to that
+   entry type against the new request and throws `ConflictException("...already used for a
+   different <type>.")` on any mismatch. It never silently overwrites, never silently
+   succeeds, and never 500s. `reverseEntry` has no idempotency key at all (double-submit
+   safety there comes from the `reversesEntryId` uniqueness instead, item 2 above).
+
+**Mutation-check pitfall worth recording**: an early attempt to mutation-check the
+idempotency-key unique index (drop it, confirm the cross-student/deterministic tests fail,
+recreate it) was run against the `scholametric` database — which `.env`'s `DATABASE_URL`
+points `prisma migrate dev` at, but which the e2e suite **never touches**. Every `npx jest`
+invocation's `globalSetup` (`test/global-setup.ts`) drops and recreates `scholametric_test`
+fresh from the full migration history before any test runs, so dropping an index on
+`scholametric` has zero effect on test outcomes — the first attempt "passed" regardless of
+the index, proving nothing. The correct technique: temporarily comment out the index's
+`CREATE UNIQUE INDEX` in its migration file, let `globalSetup`'s own `prisma migrate deploy`
+rebuild `scholametric_test` without it, run the test, then restore the file (confirmed
+byte-identical via `diff`) and let the next run rebuild it back. Re-run this way, exactly 3
+tests failed (the cross-student concurrent test and both deterministic P2002 tests); restored,
+all 21 passed again. Any future manual DB-level mutation check in this repo must target
+`scholametric_test`, or edit the migration file itself — never the dev database directly.

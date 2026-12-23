@@ -38,4 +38,11 @@ export class CreateAdjustmentDto {
   @IsDateString({ strict: true })
   @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: "entryDate must be a date-only string (YYYY-MM-DD), not a timestamp." })
   entryDate?: string;
+
+  // v0.10 step 6a (part a) — same reasoning as CreatePaymentDto/
+  // CreateRefundDto: required, not optional, sharing the same
+  // (school_id, idempotency_key) partial unique index (widened by this
+  // step's own migration to admit ADJUSTMENT alongside PAYMENT/REFUND).
+  @IsUUID()
+  idempotencyKey!: string;
 }

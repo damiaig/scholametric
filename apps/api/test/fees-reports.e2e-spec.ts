@@ -160,7 +160,7 @@ describe("Fees reports (e2e) — SPEC_V0.10.md §5/§6/§7, v0.10 step 5", () =>
     return request(app.getHttpServer())
       .post(`/api/v1/fees/students/${studentId}/adjustments`)
       .set(auth(sunriseAdminToken))
-      .send({ termId, amountKobo, reason: "E2E reports test adjustment", ...(entryDate ? { entryDate } : {}) });
+      .send({ termId, amountKobo, reason: "E2E reports test adjustment", idempotencyKey: randomUUID(), ...(entryDate ? { entryDate } : {}) });
   }
 
   async function reverseViaApi(entryId: string) {

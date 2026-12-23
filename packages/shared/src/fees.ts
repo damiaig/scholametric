@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { StudentResidency, StudentStatus } from "./students";
+import type { TermNameValue } from "./academic";
 
 // v0.10 step 1 (SPEC_V0.10.md §3/§4) — the ceiling on one fee schedule
 // LINE ITEM, in kobo: ₦10,000,000. Chosen with a wide margin under the
@@ -139,6 +140,9 @@ export const createAdjustmentSchema = z.object({
     .string()
     .regex(/^\d{4}-\d{2}-\d{2}$/, "entryDate must be YYYY-MM-DD")
     .optional(),
+  // v0.10 step 6a (part a) — required, not optional, same reasoning as
+  // createPaymentSchema/createRefundSchema.
+  idempotencyKey: z.string().uuid(),
 });
 export type CreateAdjustmentInput = z.infer<typeof createAdjustmentSchema>;
 
@@ -594,6 +598,12 @@ export const decidePlanSelectionSchema = z.object({
 });
 export type DecidePlanSelectionInput = z.infer<typeof decidePlanSelectionSchema>;
 
+// v0.10 step 6a (BACKLOG.md's plan-request display-fields item) — widened
+// with the student/term/plan names this queue needs to be usable at all
+// (previously pure FK soup); the parent-facing StudentPlanSelectionParentRecord
+// below stays trimmed, same precedent as PaymentNoticeStaffRecord vs.
+// PaymentNoticeRecord. This type is staff-only (listPlanRequests,
+// decidePlanRequest) — never returned to a parent.
 export interface StudentPlanSelectionRecord {
   id: string;
   studentId: string;
@@ -606,6 +616,18 @@ export interface StudentPlanSelectionRecord {
   note: string | null;
   createdAt: string;
   updatedAt: string;
+  student: {
+    firstName: string;
+    lastName: string;
+    admissionNumber: string;
+    classArmLabel: string | null;
+  };
+  term: {
+    name: TermNameValue;
+  };
+  plan: {
+    name: string;
+  };
 }
 
 // Trimmed shape for a parent's own view of their child's plan requests

@@ -51,8 +51,31 @@ describe("Payment plans (e2e) — SPEC_V0.10.md §4/§5/§6, v0.10 step 4", () =
   const createdGuardianIds: string[] = [];
   const createdPlanIds: string[] = [];
   let admissionCounter = 9400;
+  let sunriseArmId: string;
+  let sunriseArmLabel: string;
 
   const auth = (token: string) => ({ Authorization: `Bearer ${token}` });
+
+  // v0.10 step 6a (part a) — same query-counting scaffolding as
+  // fees-reports.e2e-spec.ts's own countQueries, one listener for the
+  // whole file. Used to prove listPlanRequests' new student/term/plan
+  // include doesn't N+1.
+  let totalQueries = 0;
+  async function countQueries(fn: () => Promise<unknown>): Promise<number> {
+    const before = totalQueries;
+    await fn();
+    return totalQueries - before;
+  }
+
+  // part (a) — gives a student a real current-session enrollment so the
+  // widened plan-request record's classArmLabel is a genuine joined
+  // string in at least one test, not just null. Reuses the SEEDED
+  // Sunrise/JSS1 arm as an FK target (read-only reuse, not writing a new
+  // shared-key row — CLAUDE.md §7 item 9 doesn't apply here).
+  async function enrollInCurrentSession(studentId: string): Promise<void> {
+    const session = await prisma.academicSession.findFirstOrThrow({ where: { schoolId: sunriseId, isCurrent: true } });
+    await prisma.studentEnrollment.create({ data: { schoolId: sunriseId, studentId, classArmId: sunriseArmId, sessionId: session.id } });
+  }
 
   function freshPlanName(tag: string): string {
     return `E2E-PLAN-${tag}-${randomUUID()}`;
@@ -158,6 +181,9 @@ describe("Payment plans (e2e) — SPEC_V0.10.md §4/§5/§6, v0.10 step 4", () =
   beforeAll(async () => {
     app = await createTestApp();
     prisma = app.get(PrismaService);
+    prisma.$on("query", () => {
+      totalQueries += 1;
+    });
 
     sunriseAdminToken = await loginAs(app, "admin@sunrise.test", "sunrise");
     sunriseBursarToken = await loginAs(app, "bursar@sunrise.test", "sunrise");
@@ -174,6 +200,13 @@ describe("Payment plans (e2e) — SPEC_V0.10.md §4/§5/§6, v0.10 step 4", () =
     });
     sunriseTermId = seededSchedule.termId;
     sunriseScheduleItemId = seededSchedule.items[0].id;
+    const sunriseArm = await prisma.classArm.findFirstOrThrow({
+      where: { schoolId: sunriseId, classLevel: { name: "JSS 1" } },
+      orderBy: { name: "asc" },
+      include: { classLevel: true },
+    });
+    sunriseArmId = sunriseArm.id;
+    sunriseArmLabel = `${sunriseArm.classLevel.name} ${sunriseArm.name}`;
 
     family1 = await setupFamily("A");
 
@@ -204,6 +237,11 @@ describe("Payment plans (e2e) — SPEC_V0.10.md §4/§5/§6, v0.10 step 4", () =
       await prisma.paymentPlanPart.deleteMany({ where: { planId: { in: createdPlanIds } } });
       await prisma.paymentPlan.deleteMany({ where: { id: { in: createdPlanIds } } });
       await deleteLedgerEntriesForStudents(prisma, createdStudentIds);
+      // part (a) — enrollInCurrentSession (added for the widened-record
+      // test) is the only fixture in this file that writes a
+      // student_enrollments row, so it's the only reason this delete is
+      // here at all.
+      await prisma.studentEnrollment.deleteMany({ where: { studentId: { in: createdStudentIds } } });
       await prisma.studentGuardian.deleteMany({ where: { studentId: { in: createdStudentIds } } });
       await prisma.refreshToken.deleteMany({ where: { userId: { in: createdUserIds } } });
       await prisma.user.deleteMany({ where: { id: { in: createdUserIds } } });
@@ -694,17 +732,35 @@ describe("Payment plans (e2e) — SPEC_V0.10.md §4/§5/§6, v0.10 step 4", () =
     it("lists a REQUESTED request; filters by status/termId/studentId; 403s Bursar/Teacher/Parent/Student", async () => {
       const plan = await createPlanViaApi(sunriseAdminToken);
       const childId = await newChildWithChargeFor(family1);
+      await enrollInCurrentSession(childId);
+      const student = await prisma.student.findUniqueOrThrow({ where: { id: childId } });
+      const term = await prisma.term.findUniqueOrThrow({ where: { id: sunriseTermId } });
+
       const selection = await request(app.getHttpServer())
         .post(`/api/v1/me/children/${childId}/fees/plan-requests`)
         .set(auth(family1.parentToken))
         .send({ termId: sunriseTermId, planId: plan.body.id });
       expect(selection.status).toBe(201);
+      // part (a) — the parent-facing record stays trimmed: no student/term/plan sub-objects at all.
+      expect(selection.body.student).toBeUndefined();
+      expect(selection.body.term).toBeUndefined();
+      expect(selection.body.plan).toBeUndefined();
 
       const list = await request(app.getHttpServer())
         .get(`/api/v1/fees/plan-requests?status=REQUESTED&termId=${sunriseTermId}&studentId=${childId}`)
         .set(auth(sunriseAdminToken));
       expect(list.status).toBe(200);
-      expect(list.body.items.map((i: { id: string }) => i.id)).toContain(selection.body.id);
+      const item = list.body.items.find((i: { id: string }) => i.id === selection.body.id);
+      expect(item).toBeDefined();
+      // part (a) — the STAFF record is widened with joined names, one query (see the "no N+1" describe below).
+      expect(item.student).toEqual({
+        firstName: student.firstName,
+        lastName: student.lastName,
+        admissionNumber: student.admissionNumber,
+        classArmLabel: sunriseArmLabel,
+      });
+      expect(item.term).toEqual({ name: term.name });
+      expect(item.plan).toEqual({ name: plan.body.name });
 
       for (const token of [sunriseBursarToken, sunriseTeacherToken, family1.parentToken, sunriseStudentToken]) {
         const response = await request(app.getHttpServer()).get("/api/v1/fees/plan-requests").set(auth(token));
@@ -726,6 +782,8 @@ describe("Payment plans (e2e) — SPEC_V0.10.md §4/§5/§6, v0.10 step 4", () =
         .send({ status: "APPROVED" });
       expect(decide.status).toBe(200);
       expect(decide.body.status).toBe("APPROVED");
+      // part (a) — the PATCH response is the same staff record shape as the list, also widened.
+      expect(decide.body.plan).toEqual({ name: plan.body.name });
       expect(decide.body.decidedByUserId).toBeTruthy();
 
       const again = await request(app.getHttpServer())
@@ -797,6 +855,66 @@ describe("Payment plans (e2e) — SPEC_V0.10.md §4/§5/§6, v0.10 step 4", () =
         .send({ status: "APPROVED" });
       expect(crossTenantPatch.status).toBe(404);
     });
+
+    // part (a) — proves listPlanRequests' new student/term/plan include
+    // (planRequestInclude, fees.service.ts) is Prisma's own nested-include
+    // batching, not an N+1: one query per ROW TYPE regardless of how many
+    // student_plan_selections rows come back. Scoped by studentId (not
+    // termId/planId — the latter isn't a supported filter) so each
+    // measurement is exact regardless of leftover rows other tests in
+    // this file create against the shared sunriseTermId.
+    it("issues the SAME number of SQL queries listing 1 widened plan-request row as listing 20", async () => {
+      const plan = await createPlanViaApi(sunriseAdminToken);
+
+      const smallStudentId = await createScratchStudentWithCharge();
+      await prisma.studentPlanSelection.create({
+        data: { schoolId: sunriseId, studentId: smallStudentId, termId: sunriseTermId, planId: plan.body.id, requestedByUserId: sunriseAdminUserId },
+      });
+
+      const smallCount = await countQueries(async () => {
+        const response = await request(app.getHttpServer())
+          .get(`/api/v1/fees/plan-requests?studentId=${smallStudentId}&pageSize=50`)
+          .set(auth(sunriseAdminToken));
+        expect(response.status).toBe(200);
+        expect(response.body.total).toBe(1);
+      });
+      // Sanity floor (fees-reports.e2e-spec.ts's own precedent) — if the
+      // counting listener itself ever went silent, both counts would read
+      // 0 and the equality below would pass vacuously, proving nothing.
+      expect(smallCount).toBeGreaterThan(0);
+
+      // The partial unique index student_plan_selections_one_pending_idx
+      // allows at most ONE REQUESTED row per (school, student, term) — so
+      // only the first of these 20 stays REQUESTED; the rest are inserted
+      // already-decided (APPROVED), which that index doesn't restrict.
+      // listPlanRequests filters by studentId alone here (no status
+      // filter), so all 20 still come back in one page.
+      const BULK_SIZE = 20;
+      const bulkStudentId = await createScratchStudentWithCharge();
+      await prisma.studentPlanSelection.createMany({
+        data: Array.from({ length: BULK_SIZE }, (_, i) => ({
+          schoolId: sunriseId,
+          studentId: bulkStudentId,
+          termId: sunriseTermId,
+          planId: plan.body.id,
+          requestedByUserId: sunriseAdminUserId,
+          ...(i === 0
+            ? {}
+            : { status: "APPROVED" as const, decidedByUserId: sunriseAdminUserId, decidedAt: new Date() }),
+        })),
+      });
+
+      const bulkCount = await countQueries(async () => {
+        const response = await request(app.getHttpServer())
+          .get(`/api/v1/fees/plan-requests?studentId=${bulkStudentId}&pageSize=50`)
+          .set(auth(sunriseAdminToken));
+        expect(response.status).toBe(200);
+        expect(response.body.total).toBe(BULK_SIZE);
+        expect(response.body.items).toHaveLength(BULK_SIZE);
+      });
+
+      expect(bulkCount).toBe(smallCount);
+    }, 30_000);
   });
 
   describe("student_plan_selections guard trigger (DB layer)", () => {

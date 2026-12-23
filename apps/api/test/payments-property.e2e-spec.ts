@@ -381,7 +381,7 @@ describe(`property (e2e): random payment/reversal sequences via the real API —
             const adjustment = await request(app.getHttpServer())
               .post(`/api/v1/fees/students/${student.id}/adjustments`)
               .set(auth(proprietorToken))
-              .send({ termId: sunriseTermId, amountKobo, reason: "Property test adjustment" });
+              .send({ termId: sunriseTermId, amountKobo, reason: "Property test adjustment", idempotencyKey: randomUUID() });
             assertInSequence(adjustment.status === 201, { iteration, studentId: student.id }, `seed adjustment expected 201, got ${adjustment.status} (${JSON.stringify(adjustment.body)})`);
             activeAdjustmentIds.push(adjustment.body.id);
           }
