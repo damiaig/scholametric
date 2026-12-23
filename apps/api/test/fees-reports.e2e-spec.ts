@@ -793,10 +793,21 @@ describe("Fees reports (e2e) — SPEC_V0.10.md §5/§6/§7, v0.10 step 5", () =>
   // standing battery rule.
   describe("scale: query count is constant regardless of student count", () => {
     it("debtors issues the SAME number of SQL queries for 5 students (armMain) as for 300 (armBulk)", async () => {
-      // armMain already has several students from earlier tests in this
-      // file by this point — that's fine, the assertion is about QUERY
-      // COUNT, not row count, and is independent of exactly how many
-      // rows exist on either side.
+      // Diagnosed (not just a "cold first request" guess): debtors() has
+      // an early-return branch when debtorIds is empty, which skips the
+      // roster/enrollments/classArm/classLevel queries entirely (4 queries
+      // instead of 8). Whether armMain already has a debtor at this point
+      // depends on whether EARLIER tests in this file happened to run
+      // first and charge one of armMain's students — true for the full
+      // file, false when this test is run alone via `-t`. A plain repeat
+      // HTTP call does nothing about that (confirmed by trying it: it
+      // early-returns too, since it doesn't change debtorIds). The actual
+      // fix is to guarantee armMain has at least one debtor from THIS
+      // test's own fixture, so smallCount always takes the SAME code path
+      // as bulkCount regardless of test order or isolation.
+      const warmupDebtorId = await createScratchStudent(armMainId, { lastName: "ScaleWarmup" });
+      await createCharge(warmupDebtorId, termFirstId, 1_00, schoolToday());
+
       const smallCount = await countQueries(async () => {
         const response = await request(app.getHttpServer())
           .get(`/api/v1/fees/reports/debtors?termId=${termFirstId}&classArmId=${armMainId}&pageSize=20`)
