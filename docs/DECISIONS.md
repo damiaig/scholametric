@@ -10630,32 +10630,83 @@ all 21 passed again. Any future manual DB-level mutation check in this repo must
 
 Two follow-ups from reviewing step 6a before approval.
 
-**1. The in-lock pre-check's own mutation check**, not done at commit time (the test's comment
-had claimed it was). Disabling only its early return — the unique index and the outer P2002
-catch both left intact — failed 6 of the 7 idempotency tests. Not with a clean wrong-status
-assertion: each failing request instead ran past its 30s jest timeout, because the second of
-two concurrent same-key requests for the same student now runs the full
-aggregate-ledger-for-student + cap check + insert-that-fails path while still holding the
-student advisory lock, instead of returning the moment the pre-check sees the row — the lock
-is held far longer, and the resulting contention is what times the test out rather than
-failing it outright. Restored (confirmed byte-identical via `diff`): 7/7 passing again in
-~3.5s, full file 21/21 in ~3.9s. The test's comment is corrected to describe this failure mode
-precisely instead of asserting it was already checked.
+**1. The in-lock pre-check's own mutation check — corrected after a repeat-run review finding.**
+Not done at commit time (the test's comment had claimed it was). A first attempt — one mutated
+run, disabling only the early return (unique index + outer P2002 catch left intact) — showed 6
+of 7 idempotency tests failing via a 30s jest timeout, and was written up here as proof the
+early return mattered. Review feedback asked for the check to be repeated (3 mutated-failing /
+4 restored-passing, not one of each) specifically because a single run proves little on its
+own — and repeating the IDENTICAL mutation, fresh, with full (non-truncated) output, showed
+something different: 3/3 fresh mutated runs passed ALL 8 tests (the file had grown by one test
+since the first attempt) in ~3.4s each, no timeouts, no failures at all. The original "6/7
+failed" result does not reproduce and was most likely a transient environmental artifact (this
+machine was on battery power, and the attempt happened shortly after an unrelated stuck-process
+SIGTERM — not investigated further since the failure itself cannot be reproduced to investigate).
 
-**2. `entryDate` on a replay that spans a school-day boundary (midnight Africa/Lagos) — not
-handled, for both `createPayment` and `createAdjustment` identically.** Both compute
-`const entryDate = dto.entryDate ?? schoolToday();` once, at the top of the method, using the
-CURRENT request's own wall-clock time (`schoolToday()` with no argument defaults to
-`new Date()`). `resolvePaymentReplay`/`resolveAdjustmentReplay` then compare the EXISTING row's
-stored `entryDate` against this freshly-recomputed value, not against whatever `schoolToday()`
-returned for the original request. If a client omits `entryDate`, the original request lands
-before Lagos midnight, and the replay (whether a genuine double-click retry or the exact-same
-idempotency key sent again later) lands after it, `schoolToday()` now returns the next day — the
-match check fails on `entryDate` alone even though amount/method/reference/reason are identical,
-and the replay gets the wrong "already used for a different payment/adjustment" 409 instead of
-replaying. This is a pre-existing gap from step 3a (payments), inherited unchanged by step 6a
-(adjustments) because the shape was copied exactly as specified. No fix applied here — out of
-this step's requested scope — but worth a decision before it's relied on: either the client
-should always send an explicit `entryDate` for anything idempotency-sensitive, or a future step
-should store the ORIGINAL request's resolved `entryDate` for comparison instead of recomputing
-it fresh on each replay attempt.
+Reasoning through the code confirms the NON-failing result is actually the correct expectation:
+once the early return is disabled, the second of two concurrent same-key transactions for one
+student still runs the full aggregate+cap+insert-attempt path, but that insert attempt simply
+hits the unique index, throws P2002, and is caught by the SAME outer catch that already handles
+the cross-student race — converging on the correct replay either way. The early return is a
+performance optimization (skip the expensive path once the pre-check already knows it's a
+replay), not a correctness dependency for this test; the unique index + outer P2002 catch are
+what the previously-established "Deterministic idempotency proof" entry already names as the
+real backstop. Same shape as the `COALESCE` finding further up this log: kept as-is (it
+genuinely makes the common same-student-replay path cheaper), but makes no correctness claim of
+its own and is not covered by a reproducible mutation check. The test's comment is corrected a
+second time to state this plainly instead of describing a failure mode that does not reproduce.
+
+**2. `entryDate` on a replay that spans a school-day boundary (midnight Africa/Lagos) — now
+fixed**, for `createPayment`, `createAdjustment`, and `createRefund` (confirmed to share the
+identical gap; `confirmPaymentNotice` does not — see below). All three previously compared the
+EXISTING row's stored `entryDate` against `const entryDate = dto.entryDate ?? schoolToday();`,
+computed fresh at the top of the method using the CURRENT request's own wall-clock time, not
+against whatever the ORIGINAL request resolved. If a client omitted `entryDate`, a genuine
+replay landing after Lagos midnight got the wrong "already used for a different
+payment/adjustment/refund" 409 even though amount/method/reference/reason were identical.
+Fixed in `resolvePaymentReplay`/`resolveAdjustmentReplay`/`resolveRefundReplay`: each now
+compares against the stored row ONLY when `dto.entryDate` was explicitly provided; an omitted
+`entryDate` skips that comparison entirely (replays regardless of which day it stored), while an
+explicit `entryDate` that genuinely differs still 409s exactly as before. The now-unused
+already-defaulted `entryDate` parameter was dropped from all three functions' signatures.
+
+`confirmPaymentNotice` does NOT have this gap: its `entryDate` is `notice.transferDate` — a
+value stored once on the notice row at creation, invariant across any later confirm/replay
+attempt — never a `schoolToday()` default recomputed per call. No change needed there.
+
+Proven with new deterministic unit tests (`fees-replay.spec.ts`, no DB, no HTTP — reaching the
+three private `resolve*Replay` methods directly, since the real bug depends on wall-clock timing
+a live e2e run cannot deterministically control): for each of the three, a stored entry dated
+"yesterday" replays cleanly when the request omits `entryDate`, and still 409s when the request
+gives an explicit, genuinely different date. Mutation-checked by reverting all three comparisons
+to the old unconditional form (comparing against `dto.entryDate` even when `undefined`): 3/3
+mutated runs failed exactly the 3 "omitted entryDate" tests (the 3 "explicit different date"
+tests were unaffected and kept passing); restored (confirmed byte-identical via `diff`), 4/4
+runs passed all 6 tests.
+
+**3. Cross-type idempotency key reuse, now covered for adjustment too.** A new
+`adjustments.e2e-spec.ts` test: the same key used for a PAYMENT first, then an ADJUSTMENT,
+409s with "already used for a different adjustment" and creates no adjustment row —
+`resolveAdjustmentReplay`'s `type` comparison was already written for exactly this case (step
+6a's original build), just not tested directly until now.
+
+**4. `listPlanRequests`'s query-count test, mutation-checked.** A deliberate N+1 (a per-row
+`prisma.student.findUnique` after the existing batched query) was added temporarily. 3/3
+mutated runs failed `expect(bulkCount).toBe(smallCount)` (the N+1 adds one extra query per row,
+so 20 rows cost 19 more than 1 row does); restored (confirmed byte-identical via `diff`), 4/4
+runs passed.
+
+**5. `reverseEntry`'s P2002-catch `ENTRY_ALREADY_REVERSED` branch is defensive and effectively
+unreachable, same shape as the `COALESCE` finding above — no coverage claimed.** Two
+transactions can only race to violate `ledger_entries_reverses_entry_id_key` by targeting the
+SAME `entryId`, which means the SAME `studentId`, which means the SAME per-student advisory
+lock (`reverseEntry` takes it before its own "already reversed" pre-check). The second
+transaction can only reach the `tx.ledgerEntry.create` call that could throw P2002 AFTER the
+first has committed and released that lock — at which point its own pre-check (`alreadyReversed`,
+re-read fresh under the lock) already sees the first reversal and throws the SAME
+`ENTRY_ALREADY_REVERSED` conflict before ever attempting the insert. The concurrent "two
+simultaneous reversal attempts" e2e test (`reversals.e2e-spec.ts`) proves the lock serializes the
+race and the loser gets the code — but it proves the IN-LOCK pre-check path, not the P2002-catch
+path. The P2002 catch is kept as defensive code (protects against a future write path to
+`reverseEntry` that somehow bypasses the lock) but makes no correctness claim of its own and is
+not covered by a dedicated mutation check.

@@ -449,18 +449,22 @@ describe("POST /fees/students/:id/adjustments (e2e) — SPEC_V0.10.md §4/§5", 
     });
 
     // Mutation-checked manually (see docs/DECISIONS.md, step 6a review
-    // round): disabling the in-lock pre-check's early return alone (unique
-    // index + P2002 catch left intact) failed 6 of the 7 idempotency
-    // tests — not with a clean wrong-status assertion, but by each
-    // request TIMING OUT at 30s (the second of two concurrent same-key
-    // requests now runs the full aggregate+cap+insert path while still
-    // holding the student advisory lock, instead of returning the moment
-    // the pre-check sees the row). Restored: 7/7 passing again in ~3.5s.
-    // Separately, removing the unique index alone (via a migration-file
-    // edit, since globalSetup rebuilds scholametric_test fresh every
-    // run) failed 3 tests cleanly; both mutations confirm this test is
-    // sensitive to either protection, same reasoning as payments.e2e-spec.ts's
-    // own identically-shaped test.
+    // round, corrected after a repeat-run review finding): disabling the
+    // in-lock pre-check's early return alone (unique index + P2002 catch
+    // left intact) does NOT make this test fail — 3/3 fresh repeat runs
+    // all passed. The second of two concurrent same-key transactions
+    // still runs the full aggregate+cap+insert path, but its insert
+    // attempt simply hits the unique index, throws P2002, and is caught
+    // by the SAME outer catch that already handles the cross-student
+    // race — converging on the correct replay either way. The early
+    // return is a performance optimization, not a correctness dependency
+    // for THIS test. Separately, removing the unique index alone (via a
+    // migration-file edit, since globalSetup rebuilds scholametric_test
+    // fresh every run) failed 3 tests cleanly, restored 4/4 — that
+    // index + the outer P2002 catch are the real backstop, same
+    // reasoning payments.e2e-spec.ts's own identically-shaped test and
+    // this file's "Deterministic idempotency proof" precedent already
+    // establish.
     it("the SAME key and the SAME student, called truly concurrently: exactly one adjustment is created, the other replays", async () => {
       const studentId = await createThrowawayStudent(10_000_00);
       const key = randomUUID();
@@ -501,6 +505,32 @@ describe("POST /fees/students/:id/adjustments (e2e) — SPEC_V0.10.md §4/§5", 
 
       const totalAdjustments = await prisma.ledgerEntry.count({ where: { studentId: { in: [studentA, studentB] }, type: "ADJUSTMENT" } });
       expect(totalAdjustments).toBe(1);
+    });
+
+    // review round — the SAME key reused across TWO DIFFERENT ledger
+    // entry types for the SAME student: resolveAdjustmentReplay compares
+    // `type` (review item 4's cross-type key-reuse case, same as
+    // resolvePaymentReplay/resolveRefundReplay), so a key already bound
+    // to a PAYMENT is a genuine conflict here, not a coincidence.
+    it("the SAME key used for a PAYMENT first, then an ADJUSTMENT: the adjustment 409s and creates nothing", async () => {
+      const studentId = await createThrowawayStudent(10_000_00);
+      const key = randomUUID();
+
+      const payment = await request(app.getHttpServer())
+        .post(`/api/v1/fees/students/${studentId}/payments`)
+        .set(auth(sunriseAdminToken))
+        .send({ amountKobo: 500_00, method: "CASH", idempotencyKey: key });
+      expect(payment.status).toBe(201);
+
+      const adjustment = await request(app.getHttpServer())
+        .post(`/api/v1/fees/students/${studentId}/adjustments`)
+        .set(auth(sunriseAdminToken))
+        .send({ termId: sunriseTermId, amountKobo: 500_00, reason: "Cross-type reuse", idempotencyKey: key });
+      expect(adjustment.status).toBe(409);
+      expect(adjustment.body.message).toContain("already used for a different adjustment");
+
+      const adjustmentCount = await prisma.ledgerEntry.count({ where: { studentId, type: "ADJUSTMENT" } });
+      expect(adjustmentCount).toBe(0);
     });
 
     // Forces the P2002 recovery branch deterministically, every run, via

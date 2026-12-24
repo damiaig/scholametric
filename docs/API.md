@@ -3182,7 +3182,9 @@ true` response header (never a second row), the same key with a different body i
 `(school_id, idempotency_key)`, now widened to admit `ADJUSTMENT` alongside
 `PAYMENT`/`REFUND` — `docs/DECISIONS.md`). `404` if the student or term doesn't exist in
 this school. Writes an `audit_logs` row (`"ledgerEntry"`/`"adjustment"`) — except on a
-replay, which writes none.
+replay, which writes none. Same `entryDate` replay rule as `POST .../payments`: compared
+to the stored row only if the replay request explicitly provides one; omitted always
+replays, an explicit differing date still `409`s (`docs/DECISIONS.md`).
 
 The reversal endpoint itself is Step 3, but an adjustment is reversible by design — a
 `REVERSAL` row referencing it frees up this cap again (`docs/DECISIONS.md`).
@@ -3255,10 +3257,16 @@ have already happened by the time the response reaches the client (see `docs/
 DECISIONS.md`).
 
 **Idempotency**: sending the identical `idempotencyKey` twice (same student, amount,
-method, reference, entryDate, and entry type — the key's uniqueness is per-school, not
+method, reference, and entry type — the key's uniqueness is per-school, not
 per-endpoint, so it is shared with Step 3b's refund endpoint) returns the **same**
 record both times, `201` both times, the second carrying `Idempotent-Replayed: true`,
-never a second row. Sending the same key with a **different** body is `409`. Protected
+never a second row. `entryDate` is compared too, but **only if the replay request
+explicitly provides one** — an omitted `entryDate` always replays regardless of which day
+the original entry was stored under (v0.10 step 6a review round: `entryDate` defaults to
+`schoolToday()` fresh on every call, so comparing a replay's *recomputed* default against
+the stored row would wrongly 409 a genuine replay that happens to land after Africa/Lagos
+midnight). An explicit `entryDate` that genuinely differs still `409`s. Sending the same
+key with a **different** body is `409`. Protected
 two ways: a cheap in-transaction pre-check (right
 after the per-student advisory lock, before the receipt-counter lock), which alone
 serializes two requests for the *same* student; and a partial unique index on

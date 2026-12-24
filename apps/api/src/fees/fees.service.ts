@@ -794,14 +794,14 @@ export class FeesService {
       });
 
       if (result.kind === "existing") {
-        return this.resolveAdjustmentReplay(result.entry, studentId, dto, entryDate);
+        return this.resolveAdjustmentReplay(result.entry, studentId, dto);
       }
       return { record: toLedgerEntryRecord(result.entry), replayed: false };
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
         const existing = await this.prisma.ledgerEntry.findFirst({ where: { schoolId, idempotencyKey: dto.idempotencyKey } });
         if (existing) {
-          return this.resolveAdjustmentReplay(existing, studentId, dto, entryDate);
+          return this.resolveAdjustmentReplay(existing, studentId, dto);
         }
       }
       throw error;
@@ -812,11 +812,20 @@ export class FeesService {
   // comparing `type` (review item 4's cross-type key-reuse case, Step 3a)
   // — PLUS `termId` and `reason`, which an adjustment has and a payment
   // doesn't.
+  //
+  // v0.10 step 6a review round, item 1 — entryDate is compared against
+  // the STORED row only when the request explicitly provided one. dto's
+  // own entryDate (never the already-defaulted `schoolToday()` value) is
+  // used here deliberately: that default is recomputed fresh on every
+  // call, including a replay attempt, so comparing against it would make
+  // a genuine replay spanning a school-day boundary (Africa/Lagos
+  // midnight) 409 as "different" even though nothing about the request
+  // actually differs. An explicit entryDate that genuinely differs still
+  // 409s. See docs/DECISIONS.md.
   private resolveAdjustmentReplay(
     existing: LedgerEntryRow,
     studentId: string,
     dto: CreateAdjustmentDto,
-    entryDate: string,
   ): { record: LedgerEntryRecord; replayed: boolean } {
     const matches =
       existing.type === LedgerEntryType.ADJUSTMENT &&
@@ -824,7 +833,7 @@ export class FeesService {
       existing.termId === dto.termId &&
       existing.amountKobo === dto.amountKobo &&
       existing.reason === dto.reason &&
-      existing.entryDate.toISOString().slice(0, 10) === entryDate;
+      (dto.entryDate === undefined || existing.entryDate.toISOString().slice(0, 10) === dto.entryDate);
 
     if (!matches) {
       throw new ConflictException("This idempotency key was already used for a different adjustment.");
@@ -883,14 +892,14 @@ export class FeesService {
       );
 
       if (result.kind === "existing") {
-        return this.resolvePaymentReplay(result.entry, studentId, dto, entryDate);
+        return this.resolvePaymentReplay(result.entry, studentId, dto);
       }
       return { record: toLedgerEntryRecord(result.entry), replayed: false };
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
         const existing = await this.prisma.ledgerEntry.findFirst({ where: { schoolId, idempotencyKey: dto.idempotencyKey } });
         if (existing) {
-          return this.resolvePaymentReplay(existing, studentId, dto, entryDate);
+          return this.resolvePaymentReplay(existing, studentId, dto);
         }
       }
       throw error;
@@ -974,11 +983,17 @@ export class FeesService {
   // other. A replay tags its response with SKIP_AUDIT (audit.decorator.ts)
   // so AuditInterceptor writes no second audit_logs row — nothing new
   // actually happened.
+  // v0.10 step 6a review round, item 1 — entryDate is compared against
+  // the STORED row only when the request explicitly provided one (dto's
+  // own field, never the already-defaulted `schoolToday()` value — that
+  // default is recomputed fresh on every call, so comparing against it
+  // would make a genuine replay spanning a school-day boundary
+  // (Africa/Lagos midnight) 409 as "different"). An explicit entryDate
+  // that genuinely differs still 409s. See docs/DECISIONS.md.
   private resolvePaymentReplay(
     existing: LedgerEntryRow,
     studentId: string,
     dto: CreatePaymentDto,
-    entryDate: string,
   ): { record: LedgerEntryRecord; replayed: boolean } {
     const matches =
       existing.type === LedgerEntryType.PAYMENT &&
@@ -986,7 +1001,7 @@ export class FeesService {
       existing.amountKobo === dto.amountKobo &&
       existing.method === dto.method &&
       (existing.reference ?? null) === (dto.reference ?? null) &&
-      existing.entryDate.toISOString().slice(0, 10) === entryDate;
+      (dto.entryDate === undefined || existing.entryDate.toISOString().slice(0, 10) === dto.entryDate);
 
     if (!matches) {
       throw new ConflictException("This idempotency key was already used for a different payment.");
@@ -1080,14 +1095,14 @@ export class FeesService {
       });
 
       if (result.kind === "existing") {
-        return this.resolveRefundReplay(result.entry, studentId, dto, entryDate);
+        return this.resolveRefundReplay(result.entry, studentId, dto);
       }
       return { record: toLedgerEntryRecord(result.entry), replayed: false };
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
         const existing = await this.prisma.ledgerEntry.findFirst({ where: { schoolId, idempotencyKey: dto.idempotencyKey } });
         if (existing) {
-          return this.resolveRefundReplay(existing, studentId, dto, entryDate);
+          return this.resolveRefundReplay(existing, studentId, dto);
         }
       }
       throw error;
@@ -1097,11 +1112,14 @@ export class FeesService {
   // Mirrors resolvePaymentReplay exactly, including comparing `type`
   // (review item 4's cross-type key-reuse case) — PLUS `reason`, which
   // resolvePaymentReplay has no equivalent of (PAYMENT never has one).
+  // v0.10 step 6a review round, item 1 — entryDate is compared against
+  // the STORED row only when the request explicitly provided one (dto's
+  // own field, never the already-defaulted `schoolToday()` value — see
+  // resolvePaymentReplay's identical comment and docs/DECISIONS.md).
   private resolveRefundReplay(
     existing: LedgerEntryRow,
     studentId: string,
     dto: CreateRefundDto,
-    entryDate: string,
   ): { record: LedgerEntryRecord; replayed: boolean } {
     const matches =
       existing.type === LedgerEntryType.REFUND &&
@@ -1110,7 +1128,7 @@ export class FeesService {
       existing.method === dto.method &&
       existing.reference === dto.reference &&
       existing.reason === dto.reason &&
-      existing.entryDate.toISOString().slice(0, 10) === entryDate;
+      (dto.entryDate === undefined || existing.entryDate.toISOString().slice(0, 10) === dto.entryDate);
 
     if (!matches) {
       throw new ConflictException("This idempotency key was already used for a different refund.");
