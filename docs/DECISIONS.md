@@ -10630,31 +10630,55 @@ all 21 passed again. Any future manual DB-level mutation check in this repo must
 
 Two follow-ups from reviewing step 6a before approval.
 
-**1. The in-lock pre-check's own mutation check — corrected after a repeat-run review finding.**
-Not done at commit time (the test's comment had claimed it was). A first attempt — one mutated
-run, disabling only the early return (unique index + outer P2002 catch left intact) — showed 6
-of 7 idempotency tests failing via a 30s jest timeout, and was written up here as proof the
-early return mattered. Review feedback asked for the check to be repeated (3 mutated-failing /
-4 restored-passing, not one of each) specifically because a single run proves little on its
-own — and repeating the IDENTICAL mutation, fresh, with full (non-truncated) output, showed
-something different: 3/3 fresh mutated runs passed ALL 8 tests (the file had grown by one test
-since the first attempt) in ~3.4s each, no timeouts, no failures at all. The original "6/7
-failed" result does not reproduce and was most likely a transient environmental artifact (this
-machine was on battery power, and the attempt happened shortly after an unrelated stuck-process
-SIGTERM — not investigated further since the failure itself cannot be reproduced to investigate).
+**1. The in-lock pre-check's own mutation check — corrected TWICE now; the pre-check IS a real
+correctness dependency, just not for the test that was being used to prove it.** Not done at
+commit time (the test's comment had claimed it was). History:
 
-Reasoning through the code confirms the NON-failing result is actually the correct expectation:
-once the early return is disabled, the second of two concurrent same-key transactions for one
-student still runs the full aggregate+cap+insert-attempt path, but that insert attempt simply
-hits the unique index, throws P2002, and is caught by the SAME outer catch that already handles
-the cross-student race — converging on the correct replay either way. The early return is a
-performance optimization (skip the expensive path once the pre-check already knows it's a
-replay), not a correctness dependency for this test; the unique index + outer P2002 catch are
-what the previously-established "Deterministic idempotency proof" entry already names as the
-real backstop. Same shape as the `COALESCE` finding further up this log: kept as-is (it
-genuinely makes the common same-student-replay path cheaper), but makes no correctness claim of
-its own and is not covered by a reproducible mutation check. The test's comment is corrected a
-second time to state this plainly instead of describing a failure mode that does not reproduce.
+- First attempt: one mutated run, disabling only the early return (unique index + outer P2002
+  catch left intact), against the Promise.all CONCURRENT same-key test — showed 6 of 7
+  idempotency tests failing via a 30s jest timeout. Written up here as proof the early return
+  mattered.
+- Review feedback asked for the check to be repeated (3 mutated-failing / 4 restored-passing,
+  not one of each). Repeating the IDENTICAL mutation against the SAME concurrent test, fresh,
+  showed something different: 3/3 fresh runs passed ALL 8 tests, no timeouts. The "6/7 failed"
+  result didn't reproduce, and reasoning through the code explained why it shouldn't: once the
+  early return is disabled, the second of two concurrent same-key transactions still runs the
+  full aggregate+cap+insert-attempt path, but the insert attempt simply hits the unique index,
+  throws P2002, and is caught by the SAME outer catch that already handles the cross-student
+  race — converging on the correct replay either way, for a race between two concurrent calls.
+  This was written up as "the early return is a performance optimization, not a correctness
+  dependency" and left uncovered by a mutation check, same shape as the `COALESCE` finding.
+- **That conclusion was itself incomplete** (second review round). The cap check
+  (`createAdjustment`) and credit check (`createRefund`) run AFTER the pre-check and are
+  computed from an aggregate that, on a replay, already includes the FIRST call's own entry.
+  The concurrent test never exercised this because its amounts were small relative to the
+  available cap/credit — so the second call's cap/credit check still passed even with the early
+  return disabled, and the flow reached the insert → P2002 → replay path regardless. But if the
+  FIRST call consumed the ENTIRE remaining cap/credit, a replay without the early return sees
+  cap/credit = 0 and gets a clean `400` from the cap/credit check — **before ever reaching the
+  insert that would trigger the P2002 recovery.** This is not a race at all; it reproduces on a
+  single, purely sequential replay, deterministically, every time.
+
+Two new tests prove this directly: `adjustments.e2e-spec.ts`'s "the SAME key replays even when
+the first adjustment consumed the ENTIRE remaining cap" and `refunds.e2e-spec.ts`'s "the SAME
+key replays even when the first refund consumed the ENTIRE remaining credit" — each creates
+exactly enough charge/credit for one adjustment/refund to consume all of it, then replays the
+identical key+body and asserts `201` + `Idempotent-Replayed: true`, never a `400`. Mutation-checked
+by disabling each function's early return: 3/3 mutated runs failed with a `400` (not a `201`) for
+both adjustments and refunds; restored (confirmed byte-identical via `diff`), 4/4 runs passed
+both.
+
+**Correct statement of what the pre-check's early return actually does**: it is what makes a
+replay independent of the cap/credit check entirely — a replay must always succeed on its own
+terms (same key, same body, already recorded) regardless of what the CURRENT state of the
+ledger would otherwise permit. Without it, a replay is re-evaluated as if it were a brand-new
+request against the post-first-call ledger state, which can reject it outright whenever the
+first call was large enough to be the deciding factor in its own cap/credit check. The unique
+index + outer P2002 catch remain the backstop for races ACROSS two different locks (different
+students, who are never serialized against each other) — that part of the original finding
+stands. But "not a correctness dependency" was wrong as a blanket statement; it is a correctness
+dependency for any same-student replay whose amount is cap/credit-exhausting, concurrent or not.
+The test's comments are corrected a third time to state this precisely.
 
 **2. `entryDate` on a replay that spans a school-day boundary (midnight Africa/Lagos) — now
 fixed**, for `createPayment`, `createAdjustment`, and `createRefund` (confirmed to share the

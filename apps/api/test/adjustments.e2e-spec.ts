@@ -448,23 +448,56 @@ describe("POST /fees/students/:id/adjustments (e2e) — SPEC_V0.10.md §4/§5", 
       expect(adjustmentCount).toBe(1);
     });
 
+    // review round 2 — the REAL load-bearing case for the in-lock
+    // pre-check's early return: the cap check runs AFTER the pre-check
+    // (never re-checked on a replay) but is computed from an aggregate
+    // that, on a SECOND call, already includes the FIRST adjustment. If
+    // the first adjustment consumed the entire remaining cap, a replay
+    // without the pre-check's early return would see cap = 0 and 400
+    // instead of replaying — entirely deterministic, no concurrency
+    // needed to prove it (unlike the Promise.all tests above/below,
+    // which this exact mutation does NOT reliably fail — see that test's
+    // own comment). Mutation-checked: disabling the early return failed
+    // this test 3/3 (a 400, not a 201); restored (byte-identical via
+    // `diff`), 4/4 passed. docs/DECISIONS.md has the full writeup.
+    it("the SAME key replays even when the first adjustment consumed the ENTIRE remaining cap: 201 + Idempotent-Replayed, never a 400 from the cap check", async () => {
+      const chargeKobo = 5_000_00;
+      const studentId = await createThrowawayStudent(chargeKobo);
+      const key = randomUUID();
+      const body = { termId: sunriseTermId, amountKobo: chargeKobo, reason: "Consumes the entire cap", idempotencyKey: key };
+
+      const first = await request(app.getHttpServer()).post(`/api/v1/fees/students/${studentId}/adjustments`).set(auth(sunriseAdminToken)).send(body);
+      expect(first.status).toBe(201);
+
+      const second = await request(app.getHttpServer()).post(`/api/v1/fees/students/${studentId}/adjustments`).set(auth(sunriseAdminToken)).send(body);
+      expect(second.status).toBe(201);
+      expect(second.headers["idempotent-replayed"]).toBe("true");
+      expect(second.body.id).toBe(first.body.id);
+
+      const adjustmentCount = await prisma.ledgerEntry.count({ where: { studentId, type: "ADJUSTMENT" } });
+      expect(adjustmentCount).toBe(1);
+    });
+
     // Mutation-checked manually (see docs/DECISIONS.md, step 6a review
-    // round, corrected after a repeat-run review finding): disabling the
-    // in-lock pre-check's early return alone (unique index + P2002 catch
-    // left intact) does NOT make this test fail — 3/3 fresh repeat runs
-    // all passed. The second of two concurrent same-key transactions
-    // still runs the full aggregate+cap+insert path, but its insert
-    // attempt simply hits the unique index, throws P2002, and is caught
-    // by the SAME outer catch that already handles the cross-student
-    // race — converging on the correct replay either way. The early
-    // return is a performance optimization, not a correctness dependency
-    // for THIS test. Separately, removing the unique index alone (via a
-    // migration-file edit, since globalSetup rebuilds scholametric_test
-    // fresh every run) failed 3 tests cleanly, restored 4/4 — that
-    // index + the outer P2002 catch are the real backstop, same
-    // reasoning payments.e2e-spec.ts's own identically-shaped test and
-    // this file's "Deterministic idempotency proof" precedent already
-    // establish.
+    // round): disabling the in-lock pre-check's early return alone
+    // (unique index + P2002 catch left intact) does NOT make THIS test
+    // fail — 3/3 fresh repeat runs all passed, because this test's
+    // amount (750_00) is small relative to the 10,000_00 cap, so the
+    // second call's cap check still passes even without the early
+    // return, and the flow reaches insert -> P2002 -> replay regardless.
+    // This does NOT mean the early return is merely a performance
+    // optimization — see "the SAME key replays even when the first
+    // adjustment consumed the ENTIRE remaining cap" below, which the
+    // SAME mutation reliably fails (3/3), because that test's amount
+    // exhausts the cap and the second call's cap check — which runs
+    // BEFORE any insert attempt — rejects it outright. Separately,
+    // removing the unique index alone (via a migration-file edit, since
+    // globalSetup rebuilds scholametric_test fresh every run) failed
+    // this test 3 times cleanly, restored 4/4 — that index + the outer
+    // P2002 catch are the backstop for races ACROSS two different
+    // students' locks, same reasoning payments.e2e-spec.ts's own
+    // identically-shaped test and this file's "Deterministic idempotency
+    // proof" precedent already establish.
     it("the SAME key and the SAME student, called truly concurrently: exactly one adjustment is created, the other replays", async () => {
       const studentId = await createThrowawayStudent(10_000_00);
       const key = randomUUID();

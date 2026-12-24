@@ -326,6 +326,37 @@ describe("POST /fees/students/:id/refunds (e2e) — SPEC_V0.10.md §2/§4/§5", 
       expect(refundCount).toBe(1);
     });
 
+    // review round 2 (same finding as adjustments.e2e-spec.ts's own
+    // identically-shaped test) — the REAL load-bearing case for the
+    // in-lock pre-check's early return: the credit check runs AFTER the
+    // pre-check (never re-checked on a replay) but is computed from an
+    // aggregate that, on a SECOND call, already includes the FIRST
+    // refund. If the first refund consumed the entire remaining credit,
+    // a replay without the pre-check's early return would see
+    // creditKobo = 0 and 400 instead of replaying — entirely
+    // deterministic, no concurrency needed. Mutation-checked: disabling
+    // the early return failed this test 3/3 (a 400, not a 201);
+    // restored (byte-identical via `diff`), 4/4 passed. docs/
+    // DECISIONS.md has the full writeup.
+    it("the SAME key replays even when the first refund consumed the ENTIRE remaining credit: 201 + Idempotent-Replayed, never a 400 from the credit check", async () => {
+      const student = await createScratchStudent();
+      const creditKobo = 3_000_00;
+      await givePaymentCredit(student.id, creditKobo);
+      const key = randomUUID();
+      const body = { amountKobo: creditKobo, method: "CASH" as const, reference: "x", reason: "Consumes all credit", idempotencyKey: key };
+
+      const first = await request(app.getHttpServer()).post(`/api/v1/fees/students/${student.id}/refunds`).set(auth(sunriseAdminToken)).send(body);
+      expect(first.status).toBe(201);
+
+      const second = await request(app.getHttpServer()).post(`/api/v1/fees/students/${student.id}/refunds`).set(auth(sunriseAdminToken)).send(body);
+      expect(second.status).toBe(201);
+      expect(second.headers["idempotent-replayed"]).toBe("true");
+      expect(second.body.id).toBe(first.body.id);
+
+      const refundCount = await prisma.ledgerEntry.count({ where: { studentId: student.id, type: "REFUND" } });
+      expect(refundCount).toBe(1);
+    });
+
     // review item 3 — refund vs refund, SAME key, SAME student, concurrent.
     it("the SAME key and the SAME student, called truly concurrently: exactly one refund is created, the other replays", async () => {
       const student = await createScratchStudent();
