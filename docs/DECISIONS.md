@@ -10625,3 +10625,37 @@ byte-identical via `diff`) and let the next run rebuild it back. Re-run this way
 tests failed (the cross-student concurrent test and both deterministic P2002 tests); restored,
 all 21 passed again. Any future manual DB-level mutation check in this repo must target
 `scholametric_test`, or edit the migration file itself — never the dev database directly.
+
+## 2026-12-24 — v0.10 step 6a review round: in-lock pre-check mutation check, entryDate-on-replay across midnight
+
+Two follow-ups from reviewing step 6a before approval.
+
+**1. The in-lock pre-check's own mutation check**, not done at commit time (the test's comment
+had claimed it was). Disabling only its early return — the unique index and the outer P2002
+catch both left intact — failed 6 of the 7 idempotency tests. Not with a clean wrong-status
+assertion: each failing request instead ran past its 30s jest timeout, because the second of
+two concurrent same-key requests for the same student now runs the full
+aggregate-ledger-for-student + cap check + insert-that-fails path while still holding the
+student advisory lock, instead of returning the moment the pre-check sees the row — the lock
+is held far longer, and the resulting contention is what times the test out rather than
+failing it outright. Restored (confirmed byte-identical via `diff`): 7/7 passing again in
+~3.5s, full file 21/21 in ~3.9s. The test's comment is corrected to describe this failure mode
+precisely instead of asserting it was already checked.
+
+**2. `entryDate` on a replay that spans a school-day boundary (midnight Africa/Lagos) — not
+handled, for both `createPayment` and `createAdjustment` identically.** Both compute
+`const entryDate = dto.entryDate ?? schoolToday();` once, at the top of the method, using the
+CURRENT request's own wall-clock time (`schoolToday()` with no argument defaults to
+`new Date()`). `resolvePaymentReplay`/`resolveAdjustmentReplay` then compare the EXISTING row's
+stored `entryDate` against this freshly-recomputed value, not against whatever `schoolToday()`
+returned for the original request. If a client omits `entryDate`, the original request lands
+before Lagos midnight, and the replay (whether a genuine double-click retry or the exact-same
+idempotency key sent again later) lands after it, `schoolToday()` now returns the next day — the
+match check fails on `entryDate` alone even though amount/method/reference/reason are identical,
+and the replay gets the wrong "already used for a different payment/adjustment" 409 instead of
+replaying. This is a pre-existing gap from step 3a (payments), inherited unchanged by step 6a
+(adjustments) because the shape was copied exactly as specified. No fix applied here — out of
+this step's requested scope — but worth a decision before it's relied on: either the client
+should always send an explicit `entryDate` for anything idempotency-sensitive, or a future step
+should store the ORIGINAL request's resolved `entryDate` for comparison instead of recomputing
+it fresh on each replay attempt.

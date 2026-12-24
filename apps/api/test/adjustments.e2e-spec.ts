@@ -448,10 +448,18 @@ describe("POST /fees/students/:id/adjustments (e2e) — SPEC_V0.10.md §4/§5", 
       expect(adjustmentCount).toBe(1);
     });
 
-    // Mutation-checked manually during the build (see the build report):
-    // temporarily removing the in-lock pre-check alone, the unique index
-    // alone, and both together. This test is sensitive to EITHER
-    // protection being present, same reasoning as payments.e2e-spec.ts's
+    // Mutation-checked manually (see docs/DECISIONS.md, step 6a review
+    // round): disabling the in-lock pre-check's early return alone (unique
+    // index + P2002 catch left intact) failed 6 of the 7 idempotency
+    // tests — not with a clean wrong-status assertion, but by each
+    // request TIMING OUT at 30s (the second of two concurrent same-key
+    // requests now runs the full aggregate+cap+insert path while still
+    // holding the student advisory lock, instead of returning the moment
+    // the pre-check sees the row). Restored: 7/7 passing again in ~3.5s.
+    // Separately, removing the unique index alone (via a migration-file
+    // edit, since globalSetup rebuilds scholametric_test fresh every
+    // run) failed 3 tests cleanly; both mutations confirm this test is
+    // sensitive to either protection, same reasoning as payments.e2e-spec.ts's
     // own identically-shaped test.
     it("the SAME key and the SAME student, called truly concurrently: exactly one adjustment is created, the other replays", async () => {
       const studentId = await createThrowawayStudent(10_000_00);
