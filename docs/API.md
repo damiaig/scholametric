@@ -3169,13 +3169,22 @@ keyed on, there being no single created/updated resource of its own for a batch 
 ### `POST /fees/students/:id/adjustments`
 
 `PROPRIETOR`/`SCHOOL_ADMIN` only — **never** `BURSAR` (§5's table). Body: `{ termId,
-amountKobo, reason, entryDate? }`. `amountKobo` must be a positive integer no larger
-than `MAX_ADJUSTMENT_KOBO`, **and** no larger than the net charge still standing for
-that term (`sum(CHARGE) - sum(ADJUSTMENT) + sum(REVERSAL of an ADJUSTMENT)` for that
-term) — `400` over either ceiling. `reason` is required and rejected if blank after
-trimming (mirrors a DB `CHECK`). `entryDate` defaults to `schoolToday()` (Africa/Lagos)
-and is `400` if it's in the future. `404` if the student or term doesn't exist in this
-school. Writes an `audit_logs` row (`"ledgerEntry"`/`"adjustment"`).
+amountKobo, reason, entryDate?, idempotencyKey }`. `amountKobo` must be a positive
+integer no larger than `MAX_ADJUSTMENT_KOBO`, **and** no larger than the net charge
+still standing for that term (`sum(CHARGE) - sum(ADJUSTMENT) + sum(REVERSAL of an
+ADJUSTMENT)` for that term) — `400` over either ceiling. `reason` is required and
+rejected if blank after trimming (mirrors a DB `CHECK`). `entryDate` defaults to
+`schoolToday()` (Africa/Lagos) and is `400` if it's in the future. `idempotencyKey` is
+**required** UUID (v0.10 step 6a) — same double-click-guard contract as
+`POST .../payments` below: always `201`, a replay signaled by the `Idempotent-Replayed:
+true` response header (never a second row), the same key with a different body is
+`409`, protected the same two ways (in-transaction pre-check + a partial unique index on
+`(school_id, idempotency_key)`, now widened to admit `ADJUSTMENT` alongside
+`PAYMENT`/`REFUND` — `docs/DECISIONS.md`). `404` if the student or term doesn't exist in
+this school. Writes an `audit_logs` row (`"ledgerEntry"`/`"adjustment"`) — except on a
+replay, which writes none. Same `entryDate` replay rule as `POST .../payments`: compared
+to the stored row only if the replay request explicitly provides one; omitted always
+replays, an explicit differing date still `409`s (`docs/DECISIONS.md`).
 
 The reversal endpoint itself is Step 3, but an adjustment is reversible by design — a
 `REVERSAL` row referencing it frees up this cap again (`docs/DECISIONS.md`).
@@ -3234,7 +3243,10 @@ commits). An idempotent replay (see below) is signaled by the response header
 `Idempotent-Replayed: true` instead of a different status code — a real creation never
 carries this header. (Review round 3 contract change: replay used to answer `200`; see
 `docs/DECISIONS.md` for why that broke the audit-write-before-response ordering
-guarantee and was reverted.) `400` on validation failure or a future `entryDate`. `404`
+guarantee and was reverted.) CORS (`bootstrap.ts`) explicitly exposes this header
+(`exposedHeaders: ["Idempotent-Replayed"]`, v0.10 step 6a) — without it, a browser's
+cross-origin `fetch()` can receive the header but never read it from JS. `400` on
+validation failure or a future `entryDate`. `404`
 if the student doesn't exist in this school (cross-tenant included) — **recordable
 regardless of the student's status or `deletedAt`**, mirroring `GET .../ledger`'s own
 lookup, not `POST .../adjustments`'s ACTIVE-only one: a payment settles money already
@@ -3245,10 +3257,16 @@ have already happened by the time the response reaches the client (see `docs/
 DECISIONS.md`).
 
 **Idempotency**: sending the identical `idempotencyKey` twice (same student, amount,
-method, reference, entryDate, and entry type — the key's uniqueness is per-school, not
+method, reference, and entry type — the key's uniqueness is per-school, not
 per-endpoint, so it is shared with Step 3b's refund endpoint) returns the **same**
 record both times, `201` both times, the second carrying `Idempotent-Replayed: true`,
-never a second row. Sending the same key with a **different** body is `409`. Protected
+never a second row. `entryDate` is compared too, but **only if the replay request
+explicitly provides one** — an omitted `entryDate` always replays regardless of which day
+the original entry was stored under (v0.10 step 6a review round: `entryDate` defaults to
+`schoolToday()` fresh on every call, so comparing a replay's *recomputed* default against
+the stored row would wrongly 409 a genuine replay that happens to land after Africa/Lagos
+midnight). An explicit `entryDate` that genuinely differs still `409`s. Sending the same
+key with a **different** body is `409`. Protected
 two ways: a cheap in-transaction pre-check (right
 after the per-student advisory lock, before the receipt-counter lock), which alone
 serializes two requests for the *same* student; and a partial unique index on
@@ -3281,7 +3299,10 @@ school), then takes that student's advisory lock and re-reads the entry fresh un
 (the same "fresh read under the lock" pattern `POST /fees/charges/generate` already
 uses) before checking it hasn't already been reversed — `409` if it has (backed by a
 pre-existing, Step 2, unique index on `reverses_entry_id` as a second, independent
-layer).
+layer). This "already reversed" `409` carries `code: "ENTRY_ALREADY_REVERSED"` in the
+error body (v0.10 step 6a, via `AllExceptionsFilter`'s existing extra-fields passthrough)
+— the dependent-refund guard `409` just below does not carry this code; it's a different
+condition.
 
 **The dependent-refund guard** (Step 3b, SPEC_V0.10.md §5, `docs/DECISIONS.md`
 2026-12-15): reversing a `PAYMENT` or an `ADJUSTMENT` is `409` ("A refund depends on
@@ -3639,7 +3660,16 @@ does not see plan requests yet; deferred, see `docs/BACKLOG.md`). Optional filte
 `status` (`REQUESTED`/`APPROVED`/`REJECTED`), `termId`, `studentId`. **Response `200`**:
 `{ items: StudentPlanSelectionRecord[], total, page, pageSize }`, newest first
 (`createdAt desc`, tiebreak `id desc`). Each item `{ id, studentId, termId, planId,
-status, requestedByUserId, decidedByUserId, decidedAt, note, createdAt, updatedAt }`.
+status, requestedByUserId, decidedByUserId, decidedAt, note, createdAt, updatedAt,
+student: { firstName, lastName, admissionNumber, classArmLabel }, term: { name },
+plan: { name } }` — `student`/`term`/`plan` added v0.10 step 6a, closing the
+`docs/BACKLOG.md` gap (this queue was previously pure FK soup). One joined query via
+Prisma's own nested `include` (`planRequestInclude`, `fees.service.ts`), not a raw SQL
+join and not N+1 — same pattern `GET /fees/payment-notices` already uses for its own
+student identification. `classArmLabel` is `null` when the student has no current-session
+enrollment. The parent-facing `StudentPlanSelectionParentRecord`
+(`POST`/`GET /me/children/:id/fees/plan-requests`) stays trimmed — it never carries these
+three fields.
 
 ### `PATCH /fees/plan-requests/:id` (v0.10 step 4)
 

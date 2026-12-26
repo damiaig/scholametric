@@ -184,6 +184,9 @@ describe("POST /fees/entries/:id/reversal (e2e) — SPEC_V0.10.md §4/§5", () =
         .set(auth(sunriseAdminToken))
         .send({ reason: "Attempted" });
       expect(response.status).toBe(409);
+      // part (b) — this is the DIFFERENT 409 (dependent-refund guard), not
+      // the already-reversed one; it must not carry that code.
+      expect(response.body.code).toBeUndefined();
 
       const reversalCount = await prisma.ledgerEntry.count({ where: { reversesEntryId: payment.id } });
       expect(reversalCount).toBe(0);
@@ -272,6 +275,8 @@ describe("POST /fees/entries/:id/reversal (e2e) — SPEC_V0.10.md §4/§5", () =
         .set(auth(sunriseAdminToken))
         .send({ reason: "Attempted" });
       expect(response.status).toBe(409);
+      // part (b) — same distinct-409 check as the PAYMENT-side guard test.
+      expect(response.body.code).toBeUndefined();
     });
 
     // review item 3 — "refund vs ADJUSTMENT reversal," same shape as the
@@ -326,6 +331,8 @@ describe("POST /fees/entries/:id/reversal (e2e) — SPEC_V0.10.md §4/§5", () =
 
     const second = await request(app.getHttpServer()).post(`/api/v1/fees/entries/${payment.id}/reversal`).set(auth(sunriseAdminToken)).send({ reason: "Second" });
     expect(second.status).toBe(409);
+    // part (b) — the already-reversed 409 carries a stable code.
+    expect(second.body.code).toBe("ENTRY_ALREADY_REVERSED");
 
     const reversalCount = await prisma.ledgerEntry.count({ where: { reversesEntryId: payment.id } });
     expect(reversalCount).toBe(1);
@@ -447,6 +454,11 @@ describe("POST /fees/entries/:id/reversal (e2e) — SPEC_V0.10.md §4/§5", () =
 
     const statuses = [first.status, second.status].sort();
     expect(statuses).toEqual([201, 409]);
+    // part (b) — whichever of the two lost the race, its 409 carries the
+    // stable code (it is "already reversed" by the time it checks, whether
+    // caught by the in-lock pre-check or the unique-index backstop).
+    const loser = first.status === 409 ? first : second;
+    expect(loser.body.code).toBe("ENTRY_ALREADY_REVERSED");
 
     const reversalCount = await prisma.ledgerEntry.count({ where: { reversesEntryId: payment.id } });
     expect(reversalCount).toBe(1);

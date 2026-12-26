@@ -354,6 +354,39 @@ describe("POST /fees/students/:id/payments (e2e) — SPEC_V0.10.md §2/§4/§5",
       expect(paymentCount).toBe(1);
     });
 
+    // part (c) — Idempotent-Replayed is a custom response header; without
+    // exposedHeaders, a browser's cross-origin fetch() can't read it even
+    // though it's on the response. supertest isn't a real browser and never
+    // enforces header-visibility, so the only thing worth proving at this
+    // layer is that the server actually SENDS the
+    // Access-Control-Expose-Headers directive — that directive is what
+    // genuinely controls real-browser JS visibility, so asserting its
+    // presence (sent only when the request carries a matching Origin, same
+    // as any other CORS header) is the complete, correct proof available
+    // via supertest. Piggybacks on a real replay so both the header and the
+    // flag it's meant to expose are proven on the SAME response.
+    it("a replayed response carries Access-Control-Expose-Headers naming Idempotent-Replayed, when the request has a matching Origin", async () => {
+      const student = await createScratchStudent();
+      const key = randomUUID();
+      const body = { amountKobo: 50_00, method: "CASH" as const, idempotencyKey: key };
+
+      await request(app.getHttpServer())
+        .post(`/api/v1/fees/students/${student.id}/payments`)
+        .set(auth(sunriseAdminToken))
+        .set("Origin", "http://localhost:5173")
+        .send(body);
+
+      const replay = await request(app.getHttpServer())
+        .post(`/api/v1/fees/students/${student.id}/payments`)
+        .set(auth(sunriseAdminToken))
+        .set("Origin", "http://localhost:5173")
+        .send(body);
+
+      expect(replay.status).toBe(201);
+      expect(replay.headers["idempotent-replayed"]).toBe("true");
+      expect(replay.headers["access-control-expose-headers"]).toContain("Idempotent-Replayed");
+    });
+
     it("the SAME key with a DIFFERENT amount — second call 409s, nothing extra is created", async () => {
       const student = await createScratchStudent();
       const key = randomUUID();

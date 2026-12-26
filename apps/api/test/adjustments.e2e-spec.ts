@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { INestApplication } from "@nestjs/common";
 import request from "supertest";
 import { MAX_ADJUSTMENT_KOBO, schoolToday } from "@scholametric/shared";
@@ -5,6 +6,7 @@ import { createTestApp } from "./utils/create-test-app";
 import { loginAs } from "./utils/login";
 import { deleteLedgerEntriesForStudents } from "./ledger-test-helpers";
 import { PrismaService } from "../src/prisma/prisma.service";
+import { FeesService } from "../src/fees/fees.service";
 
 // v0.10 step 2 (SPEC_V0.10.md §4/§5, review item 2) — POST
 // /fees/students/:id/adjustments. termId required; amount capped at the
@@ -151,7 +153,7 @@ describe("POST /fees/students/:id/adjustments (e2e) — SPEC_V0.10.md §4/§5", 
     const response = await request(app.getHttpServer())
       .post(`/api/v1/fees/students/${scratchStudentId}/adjustments`)
       .set(auth(sunriseAdminToken))
-      .send({ termId: sunriseTermId, amountKobo: 2_000_00, reason: "PTA discount" });
+      .send({ termId: sunriseTermId, amountKobo: 2_000_00, reason: "PTA discount", idempotencyKey: randomUUID() });
     expect(response.status).toBe(201);
     expect(response.body.type).toBe("ADJUSTMENT");
     expect(response.body.amountKobo).toBe(2_000_00);
@@ -168,7 +170,7 @@ describe("POST /fees/students/:id/adjustments (e2e) — SPEC_V0.10.md §4/§5", 
     const response = await request(app.getHttpServer())
       .post(`/api/v1/fees/students/${scratchStudentId}/adjustments`)
       .set(auth(sunriseAdminToken))
-      .send({ termId: sunriseTermId, amountKobo: 8_000_01, reason: "Too much" });
+      .send({ termId: sunriseTermId, amountKobo: 8_000_01, reason: "Too much", idempotencyKey: randomUUID() });
     expect(response.status).toBe(400);
     expect(response.body.message).toContain("exceeds");
   });
@@ -177,7 +179,7 @@ describe("POST /fees/students/:id/adjustments (e2e) — SPEC_V0.10.md §4/§5", 
     const response = await request(app.getHttpServer())
       .post(`/api/v1/fees/students/${scratchStudentId}/adjustments`)
       .set(auth(sunriseAdminToken))
-      .send({ termId: sunriseTermId, amountKobo: MAX_ADJUSTMENT_KOBO + 1, reason: "Too much" });
+      .send({ termId: sunriseTermId, amountKobo: MAX_ADJUSTMENT_KOBO + 1, reason: "Too much", idempotencyKey: randomUUID() });
     expect(response.status).toBe(400);
   });
 
@@ -185,14 +187,30 @@ describe("POST /fees/students/:id/adjustments (e2e) — SPEC_V0.10.md §4/§5", 
     const missing = await request(app.getHttpServer())
       .post(`/api/v1/fees/students/${scratchStudentId}/adjustments`)
       .set(auth(sunriseAdminToken))
-      .send({ termId: sunriseTermId, amountKobo: 1_00 });
+      .send({ termId: sunriseTermId, amountKobo: 1_00, idempotencyKey: randomUUID() });
     expect(missing.status).toBe(400);
 
     const blank = await request(app.getHttpServer())
       .post(`/api/v1/fees/students/${scratchStudentId}/adjustments`)
       .set(auth(sunriseAdminToken))
-      .send({ termId: sunriseTermId, amountKobo: 1_00, reason: "   " });
+      .send({ termId: sunriseTermId, amountKobo: 1_00, reason: "   ", idempotencyKey: randomUUID() });
     expect(blank.status).toBe(400);
+  });
+
+  // v0.10 step 6a (part a) — same contract as payments/refunds: missing
+  // or non-UUID idempotencyKey 400s before the service ever runs.
+  it("400s a missing idempotencyKey, and a non-UUID idempotencyKey", async () => {
+    const missing = await request(app.getHttpServer())
+      .post(`/api/v1/fees/students/${scratchStudentId}/adjustments`)
+      .set(auth(sunriseAdminToken))
+      .send({ termId: sunriseTermId, amountKobo: 1_00, reason: "x" });
+    expect(missing.status).toBe(400);
+
+    const notUuid = await request(app.getHttpServer())
+      .post(`/api/v1/fees/students/${scratchStudentId}/adjustments`)
+      .set(auth(sunriseAdminToken))
+      .send({ termId: sunriseTermId, amountKobo: 1_00, reason: "x", idempotencyKey: "not-a-uuid" });
+    expect(notUuid.status).toBe(400);
   });
 
   it("400s an entryDate in the future", async () => {
@@ -201,7 +219,7 @@ describe("POST /fees/students/:id/adjustments (e2e) — SPEC_V0.10.md §4/§5", 
     const response = await request(app.getHttpServer())
       .post(`/api/v1/fees/students/${scratchStudentId}/adjustments`)
       .set(auth(sunriseAdminToken))
-      .send({ termId: sunriseTermId, amountKobo: 1_00, reason: "Future", entryDate: future.toISOString().slice(0, 10) });
+      .send({ termId: sunriseTermId, amountKobo: 1_00, reason: "Future", entryDate: future.toISOString().slice(0, 10), idempotencyKey: randomUUID() });
     expect(response.status).toBe(400);
   });
 
@@ -215,7 +233,7 @@ describe("POST /fees/students/:id/adjustments (e2e) — SPEC_V0.10.md §4/§5", 
     const response = await request(app.getHttpServer())
       .post(`/api/v1/fees/students/${scratchStudentId}/adjustments`)
       .set(auth(sunriseAdminToken))
-      .send({ termId: sunriseTermId, amountKobo: 1_00, reason: "Tomorrow", entryDate: tomorrow });
+      .send({ termId: sunriseTermId, amountKobo: 1_00, reason: "Tomorrow", entryDate: tomorrow, idempotencyKey: randomUUID() });
     expect(response.status).toBe(400);
   });
 
@@ -226,7 +244,7 @@ describe("POST /fees/students/:id/adjustments (e2e) — SPEC_V0.10.md §4/§5", 
     const response = await request(app.getHttpServer())
       .post(`/api/v1/fees/students/${scratchStudentId}/adjustments`)
       .set(auth(sunriseAdminToken))
-      .send({ termId: sunriseTermId, amountKobo: 1_00, reason: "Timestamp", entryDate: `${schoolToday()}T00:00:00.000Z` });
+      .send({ termId: sunriseTermId, amountKobo: 1_00, reason: "Timestamp", entryDate: `${schoolToday()}T00:00:00.000Z`, idempotencyKey: randomUUID() });
     expect(response.status).toBe(400);
   });
 
@@ -267,7 +285,7 @@ describe("POST /fees/students/:id/adjustments (e2e) — SPEC_V0.10.md §4/§5", 
     const response = await request(app.getHttpServer())
       .post(`/api/v1/fees/students/${student.id}/adjustments`)
       .set(auth(sunriseAdminToken))
-      .send({ termId: sunriseTermId, amountKobo: 1_00, reason: "Explicit today", entryDate: schoolToday() });
+      .send({ termId: sunriseTermId, amountKobo: 1_00, reason: "Explicit today", entryDate: schoolToday(), idempotencyKey: randomUUID() });
     expect(response.status).toBe(201);
     expect(response.body.entryDate).toBe(schoolToday());
 
@@ -279,7 +297,7 @@ describe("POST /fees/students/:id/adjustments (e2e) — SPEC_V0.10.md §4/§5", 
     const response = await request(app.getHttpServer())
       .post(`/api/v1/fees/students/${scratchStudentId}/adjustments`)
       .set(auth(sunriseAdminToken))
-      .send({ termId: sunriseTermId, amountKobo: 1_00, reason: "x".repeat(501) });
+      .send({ termId: sunriseTermId, amountKobo: 1_00, reason: "x".repeat(501), idempotencyKey: randomUUID() });
     expect(response.status).toBe(400);
   });
 
@@ -304,7 +322,7 @@ describe("POST /fees/students/:id/adjustments (e2e) — SPEC_V0.10.md §4/§5", 
     const response = await request(app.getHttpServer())
       .post(`/api/v1/fees/students/${scratchStudentId}/adjustments`)
       .set(auth(hillcrestAdminToken))
-      .send({ termId: sunriseTermId, amountKobo: 1_00, reason: "x" });
+      .send({ termId: sunriseTermId, amountKobo: 1_00, reason: "x", idempotencyKey: randomUUID() });
     expect(response.status).toBe(404);
   });
 
@@ -332,8 +350,305 @@ describe("POST /fees/students/:id/adjustments (e2e) — SPEC_V0.10.md §4/§5", 
     const response = await request(app.getHttpServer())
       .post(`/api/v1/fees/students/${scratchStudentId}/adjustments`)
       .set(auth(sunriseAdminToken))
-      .send({ termId: sunriseTermId, amountKobo: 9_000_00, reason: "Now within the restored cap" });
+      .send({ termId: sunriseTermId, amountKobo: 9_000_00, reason: "Now within the restored cap", idempotencyKey: randomUUID() });
     expect(response.status).toBe(201);
+  });
+
+  // v0.10 step 6a (part a) — idempotency key, same shape as payments/
+  // refunds. Its own scratch students+charges (via createThrowawayStudent
+  // below), independent of scratchStudentId's own cumulative cap state,
+  // so these tests never depend on file order.
+  describe("idempotency — the double-click guard", () => {
+    const throwawayStudentIds: string[] = [];
+
+    async function createThrowawayStudent(chargeKobo: number): Promise<string> {
+      admissionCounter += 1;
+      const student = await prisma.student.create({
+        data: {
+          schoolId: sunriseId,
+          admissionNumber: `SUN/2026/${admissionCounter}`,
+          firstName: "Scratch",
+          lastName: "AdjIdem",
+          gender: "MALE",
+          dateOfBirth: new Date(Date.UTC(2015, 0, 1)),
+          guardianName: "Scratch Household",
+          guardianPhone: `+23480111${admissionCounter}`.slice(0, 14),
+          residency: "DAY",
+        },
+      });
+      throwawayStudentIds.push(student.id);
+      const tuitionItem = await prisma.feeScheduleItem.findFirstOrThrow({
+        where: { schoolId: sunriseId, name: "Tuition", schedule: { classLevelId: scratchLevelId, residency: "DAY", termId: sunriseTermId } },
+      });
+      await prisma.ledgerEntry.create({
+        data: {
+          schoolId: sunriseId,
+          studentId: student.id,
+          termId: sunriseTermId,
+          type: "CHARGE",
+          amountKobo: chargeKobo,
+          scheduleItemId: tuitionItem.id,
+          entryDate: new Date("2026-01-01T00:00:00Z"),
+          recordedByUserId: sunriseAdminUserId,
+        },
+      });
+      return student.id;
+    }
+
+    afterAll(async () => {
+      await deleteLedgerEntriesForStudents(prisma, throwawayStudentIds);
+      await prisma.student.deleteMany({ where: { id: { in: throwawayStudentIds } } });
+    });
+
+    it("the SAME key with the SAME body, called twice sequentially: both 201, the replay carries Idempotent-Replayed and writes no second audit_logs row", async () => {
+      const studentId = await createThrowawayStudent(10_000_00);
+      const key = randomUUID();
+      const body = { termId: sunriseTermId, amountKobo: 3_000_00, reason: "Sequential replay test", idempotencyKey: key };
+
+      const first = await request(app.getHttpServer()).post(`/api/v1/fees/students/${studentId}/adjustments`).set(auth(sunriseAdminToken)).send(body);
+      expect(first.status).toBe(201);
+      expect(first.headers["idempotent-replayed"]).toBeUndefined();
+
+      const auditRowsAfterFirst = await prisma.auditLog.count({
+        where: { schoolId: sunriseId, entityType: "ledgerEntry", action: "ledgerEntry.adjustment", entityId: first.body.id },
+      });
+      expect(auditRowsAfterFirst).toBe(1);
+
+      const second = await request(app.getHttpServer()).post(`/api/v1/fees/students/${studentId}/adjustments`).set(auth(sunriseAdminToken)).send(body);
+      expect(second.status).toBe(201);
+      expect(second.headers["idempotent-replayed"]).toBe("true");
+      expect(second.body.id).toBe(first.body.id);
+
+      const auditRowsAfterReplay = await prisma.auditLog.count({
+        where: { schoolId: sunriseId, entityType: "ledgerEntry", action: "ledgerEntry.adjustment", entityId: first.body.id },
+      });
+      expect(auditRowsAfterReplay).toBe(1);
+
+      const adjustmentCount = await prisma.ledgerEntry.count({ where: { studentId, type: "ADJUSTMENT" } });
+      expect(adjustmentCount).toBe(1);
+    });
+
+    it("the SAME key with a DIFFERENT amount — second call 409s, nothing extra is created", async () => {
+      const studentId = await createThrowawayStudent(10_000_00);
+      const key = randomUUID();
+      const first = await request(app.getHttpServer())
+        .post(`/api/v1/fees/students/${studentId}/adjustments`)
+        .set(auth(sunriseAdminToken))
+        .send({ termId: sunriseTermId, amountKobo: 1_000_00, reason: "First", idempotencyKey: key });
+      expect(first.status).toBe(201);
+
+      const second = await request(app.getHttpServer())
+        .post(`/api/v1/fees/students/${studentId}/adjustments`)
+        .set(auth(sunriseAdminToken))
+        .send({ termId: sunriseTermId, amountKobo: 2_000_00, reason: "First", idempotencyKey: key });
+      expect(second.status).toBe(409);
+      expect(second.body.message).toContain("already used for a different adjustment");
+
+      const adjustmentCount = await prisma.ledgerEntry.count({ where: { studentId, type: "ADJUSTMENT" } });
+      expect(adjustmentCount).toBe(1);
+    });
+
+    // review round 2 — the REAL load-bearing case for the in-lock
+    // pre-check's early return: the cap check runs AFTER the pre-check
+    // (never re-checked on a replay) but is computed from an aggregate
+    // that, on a SECOND call, already includes the FIRST adjustment. If
+    // the first adjustment consumed the entire remaining cap, a replay
+    // without the pre-check's early return would see cap = 0 and 400
+    // instead of replaying — entirely deterministic, no concurrency
+    // needed to prove it (unlike the Promise.all tests above/below,
+    // which this exact mutation does NOT reliably fail — see that test's
+    // own comment). Mutation-checked: disabling the early return failed
+    // this test 3/3 (a 400, not a 201); restored (byte-identical via
+    // `diff`), 4/4 passed. docs/DECISIONS.md has the full writeup.
+    it("the SAME key replays even when the first adjustment consumed the ENTIRE remaining cap: 201 + Idempotent-Replayed, never a 400 from the cap check", async () => {
+      const chargeKobo = 5_000_00;
+      const studentId = await createThrowawayStudent(chargeKobo);
+      const key = randomUUID();
+      const body = { termId: sunriseTermId, amountKobo: chargeKobo, reason: "Consumes the entire cap", idempotencyKey: key };
+
+      const first = await request(app.getHttpServer()).post(`/api/v1/fees/students/${studentId}/adjustments`).set(auth(sunriseAdminToken)).send(body);
+      expect(first.status).toBe(201);
+
+      const second = await request(app.getHttpServer()).post(`/api/v1/fees/students/${studentId}/adjustments`).set(auth(sunriseAdminToken)).send(body);
+      expect(second.status).toBe(201);
+      expect(second.headers["idempotent-replayed"]).toBe("true");
+      expect(second.body.id).toBe(first.body.id);
+
+      const adjustmentCount = await prisma.ledgerEntry.count({ where: { studentId, type: "ADJUSTMENT" } });
+      expect(adjustmentCount).toBe(1);
+    });
+
+    // Mutation-checked manually (see docs/DECISIONS.md, step 6a review
+    // round): disabling the in-lock pre-check's early return alone
+    // (unique index + P2002 catch left intact) does NOT make THIS test
+    // fail — 3/3 fresh repeat runs all passed, because this test's
+    // amount (750_00) is small relative to the 10,000_00 cap, so the
+    // second call's cap check still passes even without the early
+    // return, and the flow reaches insert -> P2002 -> replay regardless.
+    // This does NOT mean the early return is merely a performance
+    // optimization — see "the SAME key replays even when the first
+    // adjustment consumed the ENTIRE remaining cap" above, which the
+    // SAME mutation reliably fails (3/3), because that test's amount
+    // exhausts the cap and the second call's cap check — which runs
+    // BEFORE any insert attempt — rejects it outright. Separately,
+    // removing the unique index alone (via a migration-file edit, since
+    // globalSetup rebuilds scholametric_test fresh every run) failed
+    // this test 3 times cleanly, restored 4/4 — that index + the outer
+    // P2002 catch are the backstop for races ACROSS two different
+    // students' locks, same reasoning payments.e2e-spec.ts's own
+    // identically-shaped test and this file's "Deterministic idempotency
+    // proof" precedent already establish.
+    it("the SAME key and the SAME student, called truly concurrently: exactly one adjustment is created, the other replays", async () => {
+      const studentId = await createThrowawayStudent(10_000_00);
+      const key = randomUUID();
+      const body = { termId: sunriseTermId, amountKobo: 750_00, reason: "Concurrent", idempotencyKey: key };
+
+      const [first, second] = await Promise.all([
+        request(app.getHttpServer()).post(`/api/v1/fees/students/${studentId}/adjustments`).set(auth(sunriseAdminToken)).send(body),
+        request(app.getHttpServer()).post(`/api/v1/fees/students/${studentId}/adjustments`).set(auth(sunriseAdminToken)).send(body),
+      ]);
+
+      expect([first.status, second.status]).toEqual([201, 201]);
+      expect(first.body.id).toBe(second.body.id);
+      const replayedFlags = [first.headers["idempotent-replayed"], second.headers["idempotent-replayed"]];
+      expect(replayedFlags.filter((flag) => flag === "true")).toHaveLength(1);
+
+      const adjustmentCount = await prisma.ledgerEntry.count({ where: { studentId, type: "ADJUSTMENT" } });
+      expect(adjustmentCount).toBe(1);
+    });
+
+    it("the SAME key on TWO DIFFERENT students, called concurrently: one succeeds, the loser gets the different-body 409", async () => {
+      const studentA = await createThrowawayStudent(10_000_00);
+      const studentB = await createThrowawayStudent(10_000_00);
+      const key = randomUUID();
+
+      const [resA, resB] = await Promise.all([
+        request(app.getHttpServer())
+          .post(`/api/v1/fees/students/${studentA}/adjustments`)
+          .set(auth(sunriseAdminToken))
+          .send({ termId: sunriseTermId, amountKobo: 100_00, reason: "Race", idempotencyKey: key }),
+        request(app.getHttpServer())
+          .post(`/api/v1/fees/students/${studentB}/adjustments`)
+          .set(auth(sunriseAdminToken))
+          .send({ termId: sunriseTermId, amountKobo: 100_00, reason: "Race", idempotencyKey: key }),
+      ]);
+
+      const statuses = [resA.status, resB.status].sort();
+      expect(statuses).toEqual([201, 409]);
+
+      const totalAdjustments = await prisma.ledgerEntry.count({ where: { studentId: { in: [studentA, studentB] }, type: "ADJUSTMENT" } });
+      expect(totalAdjustments).toBe(1);
+    });
+
+    // review round — the SAME key reused across TWO DIFFERENT ledger
+    // entry types for the SAME student: resolveAdjustmentReplay compares
+    // `type` (review item 4's cross-type key-reuse case, same as
+    // resolvePaymentReplay/resolveRefundReplay), so a key already bound
+    // to a PAYMENT is a genuine conflict here, not a coincidence.
+    it("the SAME key used for a PAYMENT first, then an ADJUSTMENT: the adjustment 409s and creates nothing", async () => {
+      const studentId = await createThrowawayStudent(10_000_00);
+      const key = randomUUID();
+
+      const payment = await request(app.getHttpServer())
+        .post(`/api/v1/fees/students/${studentId}/payments`)
+        .set(auth(sunriseAdminToken))
+        .send({ amountKobo: 500_00, method: "CASH", idempotencyKey: key });
+      expect(payment.status).toBe(201);
+
+      const adjustment = await request(app.getHttpServer())
+        .post(`/api/v1/fees/students/${studentId}/adjustments`)
+        .set(auth(sunriseAdminToken))
+        .send({ termId: sunriseTermId, amountKobo: 500_00, reason: "Cross-type reuse", idempotencyKey: key });
+      expect(adjustment.status).toBe(409);
+      expect(adjustment.body.message).toContain("already used for a different adjustment");
+
+      const adjustmentCount = await prisma.ledgerEntry.count({ where: { studentId, type: "ADJUSTMENT" } });
+      expect(adjustmentCount).toBe(0);
+    });
+
+    // Forces the P2002 recovery branch deterministically, every run, via
+    // the SAME shared test seam payments/refunds already use
+    // (fees.service.ts's testHookAfterIdempotencyPrecheck) — never
+    // relying on real concurrency/timing (see the two Promise.all tests
+    // above for that).
+    describe("deterministic P2002 recovery (test seam, not a race)", () => {
+      let originalHook: typeof FeesService.testHookAfterIdempotencyPrecheck;
+
+      beforeEach(() => {
+        originalHook = FeesService.testHookAfterIdempotencyPrecheck;
+      });
+
+      afterEach(() => {
+        FeesService.testHookAfterIdempotencyPrecheck = originalHook;
+      });
+
+      it("matching body: replays 201 (with Idempotent-Replayed) carrying the winning row", async () => {
+        const studentId = await createThrowawayStudent(10_000_00);
+        const key = randomUUID();
+        const body = { termId: sunriseTermId, amountKobo: 321_00, reason: "Deterministic P2002", entryDate: schoolToday() };
+
+        let winningId!: string;
+        FeesService.testHookAfterIdempotencyPrecheck = async () => {
+          const winning = await prisma.ledgerEntry.create({
+            data: {
+              schoolId: sunriseId,
+              studentId,
+              termId: body.termId,
+              type: "ADJUSTMENT",
+              amountKobo: body.amountKobo,
+              reason: body.reason,
+              entryDate: new Date(`${body.entryDate}T00:00:00Z`),
+              recordedByUserId: sunriseAdminUserId,
+              idempotencyKey: key,
+            },
+          });
+          winningId = winning.id;
+        };
+
+        const response = await request(app.getHttpServer())
+          .post(`/api/v1/fees/students/${studentId}/adjustments`)
+          .set(auth(sunriseAdminToken))
+          .send({ ...body, idempotencyKey: key });
+
+        expect(response.status).toBe(201);
+        expect(response.headers["idempotent-replayed"]).toBe("true");
+        expect(response.body.id).toBe(winningId);
+
+        const adjustmentCount = await prisma.ledgerEntry.count({ where: { studentId, type: "ADJUSTMENT" } });
+        expect(adjustmentCount).toBe(1);
+      });
+
+      it("different body (amount differs): 409s", async () => {
+        const studentId = await createThrowawayStudent(10_000_00);
+        const key = randomUUID();
+
+        FeesService.testHookAfterIdempotencyPrecheck = async () => {
+          await prisma.ledgerEntry.create({
+            data: {
+              schoolId: sunriseId,
+              studentId,
+              termId: sunriseTermId,
+              type: "ADJUSTMENT",
+              amountKobo: 999_00, // deliberately different from the request body below
+              reason: "Winning row",
+              entryDate: new Date(`${schoolToday()}T00:00:00Z`),
+              recordedByUserId: sunriseAdminUserId,
+              idempotencyKey: key,
+            },
+          });
+        };
+
+        const response = await request(app.getHttpServer())
+          .post(`/api/v1/fees/students/${studentId}/adjustments`)
+          .set(auth(sunriseAdminToken))
+          .send({ termId: sunriseTermId, amountKobo: 500_00, reason: "Losing request", idempotencyKey: key });
+
+        expect(response.status).toBe(409);
+
+        const adjustmentCount = await prisma.ledgerEntry.count({ where: { studentId, type: "ADJUSTMENT" } });
+        expect(adjustmentCount).toBe(1);
+      });
+    });
   });
 
   // review item 5, second half — confirmed as a non-issue, not a fix: no

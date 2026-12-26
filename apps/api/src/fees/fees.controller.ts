@@ -87,11 +87,23 @@ export class FeesController {
     return this.feesService.generateCharges(dto, user);
   }
 
+  // v0.10 step 6a (part a) — same 201-always + Idempotent-Replayed header
+  // contract as createPayment above, same reasoning (including the same
+  // AuditInterceptor-ordering fix via passthrough mode).
   @Roles(UserRole.PROPRIETOR, UserRole.SCHOOL_ADMIN)
   @Audit("ledgerEntry", "adjustment")
   @Post("students/:id/adjustments")
-  createAdjustment(@Param("id", ParseUUIDPipe) id: string, @Body() dto: CreateAdjustmentDto, @CurrentUser() user: AuthenticatedUser) {
-    return this.feesService.createAdjustment(id, dto, user);
+  async createAdjustment(
+    @Param("id", ParseUUIDPipe) id: string,
+    @Body() dto: CreateAdjustmentDto,
+    @CurrentUser() user: AuthenticatedUser,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const { record, replayed } = await this.feesService.createAdjustment(id, dto, user);
+    if (replayed) {
+      res.setHeader("Idempotent-Replayed", "true");
+    }
+    return record;
   }
 
   @Roles(UserRole.PROPRIETOR, UserRole.SCHOOL_ADMIN, UserRole.BURSAR)

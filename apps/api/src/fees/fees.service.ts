@@ -62,6 +62,22 @@ const planInclude = {
 } satisfies Prisma.PaymentPlanInclude;
 type PlanRow = Prisma.PaymentPlanGetPayload<{ include: typeof planInclude }>;
 type SelectionRow = Prisma.StudentPlanSelectionGetPayload<Record<string, never>>;
+
+// v0.10 step 6a — same Prisma nested-include batching as noticeStaffInclude
+// above, for the SAME reason (BACKLOG.md): the staff plan-request queue
+// needs the student's name/admission/class plus the term and plan names,
+// in one query, not N+1. The parent-facing read (toParentSelectionRecord)
+// still uses the bare SelectionRow — it never shows these fields.
+const planRequestInclude = {
+  student: {
+    include: {
+      enrollments: { where: { session: { isCurrent: true } }, include: { classArm: { include: { classLevel: true } } }, take: 1 },
+    },
+  },
+  term: true,
+  plan: true,
+} satisfies Prisma.StudentPlanSelectionInclude;
+type PlanRequestRow = Prisma.StudentPlanSelectionGetPayload<{ include: typeof planRequestInclude }>;
 type LedgerEntryRow = Prisma.LedgerEntryGetPayload<Record<string, never>>;
 
 // v0.10 step 3c — a parent never has to cross a second join to see their
@@ -697,7 +713,22 @@ export class FeesService {
   // the reversal endpoint itself is Step 3). entryDate defaults to
   // schoolToday() and is rejected if it's in the future — not expressible
   // as a DTO decorator since "the future" depends on the call time.
-  async createAdjustment(studentId: string, dto: CreateAdjustmentDto, currentUser: AuthenticatedUser): Promise<LedgerEntryRecord> {
+  //
+  // v0.10 step 6a (part a) — idempotency added, same shape as
+  // createPayment/createRefund: a cheap pre-check inside the student lock
+  // (helps only against a race with ANOTHER request for the SAME
+  // student), the (school_id, idempotency_key) partial unique index as
+  // the real backstop for two DIFFERENT students' locks racing on the
+  // SAME key, and resolveAdjustmentReplay (below) as the single place
+  // both paths converge — never re-querying inside an aborted
+  // transaction, same reasoning as resolvePaymentReplay's own comment.
+  // The cap check runs AFTER the pre-check, same ordering as createRefund's
+  // credit check: a replay needs no fresh cap check at all.
+  async createAdjustment(
+    studentId: string,
+    dto: CreateAdjustmentDto,
+    currentUser: AuthenticatedUser,
+  ): Promise<{ record: LedgerEntryRecord; replayed: boolean }> {
     const schoolId = this.tenantContext.schoolId;
     const student = await this.prisma.student.findFirst({ where: forSchool(schoolId, { id: studentId, deletedAt: null }) });
     if (!student) {
@@ -713,43 +744,104 @@ export class FeesService {
       throw new BadRequestException("entryDate cannot be in the future.");
     }
 
-    return runLockedTransaction(this.prisma, async (tx) => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${studentLockKey(schoolId, studentId)}))`;
+    try {
+      const result = await runLockedTransaction(this.prisma, async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${studentLockKey(schoolId, studentId)}))`;
 
-      const aggregate = await this.aggregateLedgerForStudent(tx, schoolId, studentId);
-      const termRows = aggregate.filter((row) => row.effectiveTermId === dto.termId);
-      const chargedKobo = sumRows(termRows, (row) => row.type === LedgerEntryType.CHARGE);
-      const netAdjustedKobo =
-        sumRows(termRows, (row) => row.type === LedgerEntryType.ADJUSTMENT) -
-        sumRows(termRows, (row) => row.type === LedgerEntryType.REVERSAL && row.reversedType === LedgerEntryType.ADJUSTMENT);
-      const cap = chargedKobo - netAdjustedKobo;
+        const existing = await tx.ledgerEntry.findFirst({ where: { schoolId, idempotencyKey: dto.idempotencyKey } });
+        if (existing) {
+          return { kind: "existing" as const, entry: existing };
+        }
 
-      if (BigInt(dto.amountKobo) > cap) {
-        throw new BadRequestException(
-          `Amount exceeds the ${cap} kobo still charged for this term after existing adjustments.`,
-        );
-      }
+        // Same test seam as createPayment/createRefund — shared, not
+        // duplicated, keyed by call site in each test, not by entry type.
+        await FeesService.testHookAfterIdempotencyPrecheck();
 
-      const created = await tx.ledgerEntry.create({
-        data: {
-          schoolId,
-          studentId,
-          termId: dto.termId,
-          type: LedgerEntryType.ADJUSTMENT,
-          amountKobo: dto.amountKobo,
-          reason: dto.reason,
-          // PROVE finding: Prisma's client rejects a bare "YYYY-MM-DD"
-          // string for a @db.Date field — entryDate itself stays a plain
-          // string above (correct for the string comparison against
-          // schoolToday() just above), converted only here at the point
-          // of the actual write, same as generateChargesForOneStudent's
-          // identical fix.
-          entryDate: new Date(`${entryDate}T00:00:00Z`),
-          recordedByUserId: currentUser.userId,
-        },
+        const aggregate = await this.aggregateLedgerForStudent(tx, schoolId, studentId);
+        const termRows = aggregate.filter((row) => row.effectiveTermId === dto.termId);
+        const chargedKobo = sumRows(termRows, (row) => row.type === LedgerEntryType.CHARGE);
+        const netAdjustedKobo =
+          sumRows(termRows, (row) => row.type === LedgerEntryType.ADJUSTMENT) -
+          sumRows(termRows, (row) => row.type === LedgerEntryType.REVERSAL && row.reversedType === LedgerEntryType.ADJUSTMENT);
+        const cap = chargedKobo - netAdjustedKobo;
+
+        if (BigInt(dto.amountKobo) > cap) {
+          throw new BadRequestException(
+            `Amount exceeds the ${cap} kobo still charged for this term after existing adjustments.`,
+          );
+        }
+
+        const entry = await tx.ledgerEntry.create({
+          data: {
+            schoolId,
+            studentId,
+            termId: dto.termId,
+            type: LedgerEntryType.ADJUSTMENT,
+            amountKobo: dto.amountKobo,
+            reason: dto.reason,
+            // PROVE finding: Prisma's client rejects a bare "YYYY-MM-DD"
+            // string for a @db.Date field — entryDate itself stays a plain
+            // string above (correct for the string comparison against
+            // schoolToday() just above), converted only here at the point
+            // of the actual write, same as generateChargesForOneStudent's
+            // identical fix.
+            entryDate: new Date(`${entryDate}T00:00:00Z`),
+            recordedByUserId: currentUser.userId,
+            idempotencyKey: dto.idempotencyKey,
+          },
+        });
+        return { kind: "created" as const, entry };
       });
-      return toLedgerEntryRecord(created);
-    });
+
+      if (result.kind === "existing") {
+        return this.resolveAdjustmentReplay(result.entry, studentId, dto);
+      }
+      return { record: toLedgerEntryRecord(result.entry), replayed: false };
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+        const existing = await this.prisma.ledgerEntry.findFirst({ where: { schoolId, idempotencyKey: dto.idempotencyKey } });
+        if (existing) {
+          return this.resolveAdjustmentReplay(existing, studentId, dto);
+        }
+      }
+      throw error;
+    }
+  }
+
+  // Mirrors resolvePaymentReplay/resolveRefundReplay exactly, including
+  // comparing `type` (review item 4's cross-type key-reuse case, Step 3a)
+  // — PLUS `termId` and `reason`, which an adjustment has and a payment
+  // doesn't.
+  //
+  // v0.10 step 6a review round, item 1 — entryDate is compared against
+  // the STORED row only when the request explicitly provided one. dto's
+  // own entryDate (never the already-defaulted `schoolToday()` value) is
+  // used here deliberately: that default is recomputed fresh on every
+  // call, including a replay attempt, so comparing against it would make
+  // a genuine replay spanning a school-day boundary (Africa/Lagos
+  // midnight) 409 as "different" even though nothing about the request
+  // actually differs. An explicit entryDate that genuinely differs still
+  // 409s. See docs/DECISIONS.md.
+  private resolveAdjustmentReplay(
+    existing: LedgerEntryRow,
+    studentId: string,
+    dto: CreateAdjustmentDto,
+  ): { record: LedgerEntryRecord; replayed: boolean } {
+    const matches =
+      existing.type === LedgerEntryType.ADJUSTMENT &&
+      existing.studentId === studentId &&
+      existing.termId === dto.termId &&
+      existing.amountKobo === dto.amountKobo &&
+      existing.reason === dto.reason &&
+      (dto.entryDate === undefined || existing.entryDate.toISOString().slice(0, 10) === dto.entryDate);
+
+    if (!matches) {
+      throw new ConflictException("This idempotency key was already used for a different adjustment.");
+    }
+
+    const record = toLedgerEntryRecord(existing) as LedgerEntryRecord & Record<symbol, unknown>;
+    record[SKIP_AUDIT] = true;
+    return { record, replayed: true };
   }
 
   // v0.10 step 3a (SPEC_V0.10.md §2/§4/§5) — review item 7: deliberately
@@ -800,14 +892,14 @@ export class FeesService {
       );
 
       if (result.kind === "existing") {
-        return this.resolvePaymentReplay(result.entry, studentId, dto, entryDate);
+        return this.resolvePaymentReplay(result.entry, studentId, dto);
       }
       return { record: toLedgerEntryRecord(result.entry), replayed: false };
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
         const existing = await this.prisma.ledgerEntry.findFirst({ where: { schoolId, idempotencyKey: dto.idempotencyKey } });
         if (existing) {
-          return this.resolvePaymentReplay(existing, studentId, dto, entryDate);
+          return this.resolvePaymentReplay(existing, studentId, dto);
         }
       }
       throw error;
@@ -891,11 +983,17 @@ export class FeesService {
   // other. A replay tags its response with SKIP_AUDIT (audit.decorator.ts)
   // so AuditInterceptor writes no second audit_logs row — nothing new
   // actually happened.
+  // v0.10 step 6a review round, item 1 — entryDate is compared against
+  // the STORED row only when the request explicitly provided one (dto's
+  // own field, never the already-defaulted `schoolToday()` value — that
+  // default is recomputed fresh on every call, so comparing against it
+  // would make a genuine replay spanning a school-day boundary
+  // (Africa/Lagos midnight) 409 as "different"). An explicit entryDate
+  // that genuinely differs still 409s. See docs/DECISIONS.md.
   private resolvePaymentReplay(
     existing: LedgerEntryRow,
     studentId: string,
     dto: CreatePaymentDto,
-    entryDate: string,
   ): { record: LedgerEntryRecord; replayed: boolean } {
     const matches =
       existing.type === LedgerEntryType.PAYMENT &&
@@ -903,7 +1001,7 @@ export class FeesService {
       existing.amountKobo === dto.amountKobo &&
       existing.method === dto.method &&
       (existing.reference ?? null) === (dto.reference ?? null) &&
-      existing.entryDate.toISOString().slice(0, 10) === entryDate;
+      (dto.entryDate === undefined || existing.entryDate.toISOString().slice(0, 10) === dto.entryDate);
 
     if (!matches) {
       throw new ConflictException("This idempotency key was already used for a different payment.");
@@ -997,14 +1095,14 @@ export class FeesService {
       });
 
       if (result.kind === "existing") {
-        return this.resolveRefundReplay(result.entry, studentId, dto, entryDate);
+        return this.resolveRefundReplay(result.entry, studentId, dto);
       }
       return { record: toLedgerEntryRecord(result.entry), replayed: false };
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
         const existing = await this.prisma.ledgerEntry.findFirst({ where: { schoolId, idempotencyKey: dto.idempotencyKey } });
         if (existing) {
-          return this.resolveRefundReplay(existing, studentId, dto, entryDate);
+          return this.resolveRefundReplay(existing, studentId, dto);
         }
       }
       throw error;
@@ -1014,11 +1112,14 @@ export class FeesService {
   // Mirrors resolvePaymentReplay exactly, including comparing `type`
   // (review item 4's cross-type key-reuse case) — PLUS `reason`, which
   // resolvePaymentReplay has no equivalent of (PAYMENT never has one).
+  // v0.10 step 6a review round, item 1 — entryDate is compared against
+  // the STORED row only when the request explicitly provided one (dto's
+  // own field, never the already-defaulted `schoolToday()` value — see
+  // resolvePaymentReplay's identical comment and docs/DECISIONS.md).
   private resolveRefundReplay(
     existing: LedgerEntryRow,
     studentId: string,
     dto: CreateRefundDto,
-    entryDate: string,
   ): { record: LedgerEntryRecord; replayed: boolean } {
     const matches =
       existing.type === LedgerEntryType.REFUND &&
@@ -1027,7 +1128,7 @@ export class FeesService {
       existing.method === dto.method &&
       existing.reference === dto.reference &&
       existing.reason === dto.reason &&
-      existing.entryDate.toISOString().slice(0, 10) === entryDate;
+      (dto.entryDate === undefined || existing.entryDate.toISOString().slice(0, 10) === dto.entryDate);
 
     if (!matches) {
       throw new ConflictException("This idempotency key was already used for a different refund.");
@@ -1068,7 +1169,7 @@ export class FeesService {
 
       const alreadyReversed = await tx.ledgerEntry.findFirst({ where: { schoolId, reversesEntryId: fresh.id } });
       if (alreadyReversed) {
-        throw new ConflictException("This entry has already been reversed.");
+        throw new ConflictException({ message: "This entry has already been reversed.", code: "ENTRY_ALREADY_REVERSED" });
       }
 
       // v0.10 step 3b (SPEC_V0.10.md §5, DECISIONS.md 2026-12-15) — "a
@@ -1112,7 +1213,14 @@ export class FeesService {
         });
         return toLedgerEntryRecord(created);
       } catch (error) {
-        throwIfUniqueConstraint(error, "This entry has already been reversed.");
+        // v0.10 step 6a (part b) — inlined rather than routed through the
+        // shared throwIfUniqueConstraint (prisma-errors.ts), which has 15+
+        // other call sites and no `code` field of its own; changing its
+        // signature would ripple everywhere for a need only this one site has.
+        if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+          throw new ConflictException({ message: "This entry has already been reversed.", code: "ENTRY_ALREADY_REVERSED" });
+        }
+        throw error;
       }
     });
   }
@@ -2013,6 +2121,7 @@ export class FeesService {
     const [rows, total] = await this.prisma.$transaction([
       this.prisma.studentPlanSelection.findMany({
         where,
+        include: planRequestInclude,
         orderBy: [{ createdAt: "desc" }, { id: "desc" }],
         skip: (query.page - 1) * query.pageSize,
         take: query.pageSize,
@@ -2055,7 +2164,7 @@ export class FeesService {
       throw new ConflictException("This plan request has already been decided.");
     }
 
-    const updated = await this.prisma.studentPlanSelection.findUniqueOrThrow({ where: { id } });
+    const updated = await this.prisma.studentPlanSelection.findUniqueOrThrow({ where: { id }, include: planRequestInclude });
     return toSelectionRecord(updated);
   }
 
@@ -2310,7 +2419,8 @@ function toParentPlanRecord(row: PlanRow): PaymentPlanParentRecord {
   };
 }
 
-function toSelectionRecord(row: SelectionRow): StudentPlanSelectionRecord {
+function toSelectionRecord(row: PlanRequestRow): StudentPlanSelectionRecord {
+  const enrollment = row.student.enrollments[0] ?? null;
   return {
     id: row.id,
     studentId: row.studentId,
@@ -2323,6 +2433,14 @@ function toSelectionRecord(row: SelectionRow): StudentPlanSelectionRecord {
     note: row.note,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
+    student: {
+      firstName: row.student.firstName,
+      lastName: row.student.lastName,
+      admissionNumber: row.student.admissionNumber,
+      classArmLabel: enrollment ? `${enrollment.classArm.classLevel.name} ${enrollment.classArm.name}` : null,
+    },
+    term: { name: row.term.name },
+    plan: { name: row.plan.name },
   };
 }
 
