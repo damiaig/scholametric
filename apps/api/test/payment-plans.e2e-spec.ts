@@ -785,6 +785,11 @@ describe("Payment plans (e2e) — SPEC_V0.10.md §4/§5/§6, v0.10 step 4", () =
       // part (a) — the PATCH response is the same staff record shape as the list, also widened.
       expect(decide.body.plan).toEqual({ name: plan.body.name });
       expect(decide.body.decidedByUserId).toBeTruthy();
+      // review round — childId here was never enrolled (newChildWithChargeFor
+      // never calls enrollInCurrentSession), so toSelectionRecord's
+      // `row.student.enrollments[0] ?? null` finds nothing and classArmLabel
+      // must be null, not an empty string or undefined.
+      expect(decide.body.student.classArmLabel).toBeNull();
 
       const again = await request(app.getHttpServer())
         .patch(`/api/v1/fees/plan-requests/${selection.body.id}`)
