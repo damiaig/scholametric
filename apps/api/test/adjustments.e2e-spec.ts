@@ -487,7 +487,7 @@ describe("POST /fees/students/:id/adjustments (e2e) — SPEC_V0.10.md §4/§5", 
     // return, and the flow reaches insert -> P2002 -> replay regardless.
     // This does NOT mean the early return is merely a performance
     // optimization — see "the SAME key replays even when the first
-    // adjustment consumed the ENTIRE remaining cap" below, which the
+    // adjustment consumed the ENTIRE remaining cap" above, which the
     // SAME mutation reliably fails (3/3), because that test's amount
     // exhausts the cap and the second call's cap check — which runs
     // BEFORE any insert attempt — rejects it outright. Separately,

@@ -10562,7 +10562,7 @@ entirely (confirmed 3/3 failing, 4/4 restored passing).
 
 ## 2026-12-23 — v0.10 step 6a: adjustment idempotency key, reversal 409 code, CORS exposedHeaders
 
-Four independent pieces, reviewed together:
+Five independent pieces, reviewed together:
 
 1. **`createAdjustment` gained an idempotency key**, exactly mirroring `createPayment`/
    `createRefund`'s shape (required UUID, in-lock pre-check, the shared
